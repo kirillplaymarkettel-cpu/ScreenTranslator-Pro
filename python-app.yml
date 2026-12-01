@@ -1,0 +1,77 @@
+name: Build ScreenTranslator-Pro v3.2 Portable
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Set up Python 3.10
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.10"
+
+    - name: Install dependencies (Core + Windows OCR + Offline Argos)
+      run: |
+        python -m pip install --upgrade pip
+        pip install PyQt6 rapidocr-onnxruntime deep-translator argostranslate numpy Pillow sentencepiece pyinstaller
+        pip install winrt-runtime winrt-Windows.Foundation winrt-Windows.Foundation.Collections winrt-Windows.Globalization winrt-Windows.Graphics.Imaging winrt-Windows.Media.Ocr winrt-Windows.Storage.Streams
+
+    - name: Verify project modules and Windows OCR bindings
+      run: |
+        python -m py_compile main.py core_config.py win_api.py ui_theme.py ocr_translator.py overlay_system.py dialogs_extra.py
+        python -c "import winrt.runtime, winrt.windows.foundation, winrt.windows.foundation.collections, winrt.windows.globalization, winrt.windows.graphics.imaging, winrt.windows.media.ocr, winrt.windows.storage.streams; print('WinRT OCR bindings OK')"
+
+    - name: Build Portable EXE
+      shell: pwsh
+      run: |
+        pyinstaller --noconfirm --clean --onedir --windowed --name "ScreenTranslator" `
+          --paths "." `
+          --hidden-import core_config `
+          --hidden-import win_api `
+          --hidden-import ui_theme `
+          --hidden-import ocr_translator `
+          --hidden-import overlay_system `
+          --hidden-import dialogs_extra `
+          --collect-all rapidocr_onnxruntime `
+          --collect-all onnxruntime `
+          --collect-all deep_translator `
+          --collect-all argostranslate `
+          --collect-all ctranslate2 `
+          --collect-all sentencepiece `
+          --collect-all winrt `
+          --collect-all winrt.runtime `
+          --collect-all winrt.windows.foundation `
+          --collect-all winrt.windows.foundation.collections `
+          --collect-all winrt.windows.globalization `
+          --collect-all winrt.windows.graphics.imaging `
+          --collect-all winrt.windows.media.ocr `
+          --collect-all winrt.windows.storage.streams `
+          --hidden-import winrt `
+          --hidden-import winrt.runtime `
+          --hidden-import winrt.system `
+          --hidden-import winrt.windows.foundation `
+          --hidden-import winrt.windows.foundation.collections `
+          --hidden-import winrt.windows.globalization `
+          --hidden-import winrt.windows.graphics.imaging `
+          --hidden-import winrt.windows.media.ocr `
+          --hidden-import winrt.windows.storage.streams `
+          main.py
+
+    - name: Create Portable ZIP
+      shell: pwsh
+      run: |
+        Compress-Archive -Path "dist/ScreenTranslator" -DestinationPath "ScreenTranslator-Portable.zip" -Force
+
+    - name: Upload Portable Artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: ScreenTranslator-Portable
+        path: ScreenTranslator-Portable.zip
