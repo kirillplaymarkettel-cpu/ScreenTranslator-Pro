@@ -1,10 +1,10 @@
 @echo off
 chcp 65001 >nul
 cd /d "%~dp0"
-title Сборка портативного EXE - ScreenTranslator Pro v3.2
+title Сборка портативного EXE - ScreenTranslator Pro v3.3
 
 echo ==============================================================
-echo   Сборка портативной версии ScreenTranslator Pro v3.2
+echo   Сборка портативной версии ScreenTranslator Pro v3.3
 echo ==============================================================
 echo.
 
@@ -24,7 +24,7 @@ for %%F in (main.py core_config.py win_api.py ui_theme.py ocr_translator.py over
     )
 )
 
-echo [1/2] Проверка синтаксиса всех модулей...
+echo [1/2] Проверка синтаксиса всех 7 модулей...
 python -m py_compile main.py core_config.py win_api.py ui_theme.py ocr_translator.py overlay_system.py dialogs_extra.py
 if errorlevel 1 (
     echo [ОШИБКА] Найдена синтаксическая ошибка в исходном коде!
@@ -41,6 +41,11 @@ python -m PyInstaller --noconfirm --clean --onedir --windowed --name "ScreenTran
   --hidden-import ocr_translator ^
   --hidden-import overlay_system ^
   --hidden-import dialogs_extra ^
+  --collect-all PIL ^
+  --hidden-import PIL.Image ^
+  --hidden-import PIL.ImageEnhance ^
+  --hidden-import PIL.ImageFilter ^
+  --collect-all certifi ^
   --collect-all rapidocr_onnxruntime ^
   --collect-all onnxruntime ^
   --collect-all deep_translator ^
@@ -75,7 +80,7 @@ if errorlevel 1 (
 
 echo.
 echo ==============================================================
-echo   ГОТОВО! Портативная программа v3.2 лежит в папке:
+echo   ГОТОВО! Портативная программа v3.3 лежит в папке:
 echo   dist\ScreenTranslator\ScreenTranslator.exe
 echo ==============================================================
 pause

@@ -123,7 +123,6 @@ class WinAPI:
     _kernel32 = ctypes.windll.kernel32
     _dwmapi = ctypes.windll.dwmapi
 
-    # Типизация user32
     _user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
     _user32.GetWindowLongW.restype = wintypes.LONG
     _user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
@@ -183,7 +182,6 @@ class WinAPI:
     except AttributeError:
         _set_wca = None
 
-    # Типизация kernel32
     _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     _kernel32.OpenProcess.restype = wintypes.HANDLE
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -196,7 +194,6 @@ class WinAPI:
     ]
     _kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
 
-    # Типизация dwmapi
     _dwmapi.DwmGetWindowAttribute.argtypes = [
         wintypes.HWND,
         wintypes.DWORD,
@@ -229,7 +226,7 @@ class WinAPI:
         except Exception:
             return False
 
-    # --- Матовое стекло (Acrylic) ---
+    # --- Системный Acrylic (оставлен для совместимости) ---
 
     @classmethod
     def set_window_acrylic(
@@ -239,7 +236,6 @@ class WinAPI:
         tint_hex: str = "#181C24",
         opacity: int = 185,
     ) -> bool:
-        """Включает или выключает Windows 10/11 Acrylic blur на окне."""
         if not hwnd or cls._set_wca is None:
             return False
         try:
@@ -252,7 +248,6 @@ class WinAPI:
                 g = int(clean[2:4], 16)
                 b = int(clean[4:6], 16)
                 a = max(20, min(250, int(opacity)))
-                # Формат GradientColor: 0xAABBGGRR
                 policy.AccentState = cls.ACCENT_ENABLE_ACRYLICBLURBEHIND
                 policy.AccentFlags = 2
                 policy.GradientColor = (a << 24) | (b << 16) | (g << 8) | r
@@ -340,7 +335,7 @@ class WinAPI:
         except Exception:
             pass
 
-    # --- Информация об окнах, привязка (HWND) и Per-Monitor DPI ---
+    # --- Информация об окнах, привязка (HWND), список .exe и Per-Monitor DPI ---
 
     @classmethod
     def is_window_valid(cls, hwnd: int) -> bool:
@@ -366,8 +361,7 @@ class WinAPI:
     def get_root_window(cls, hwnd: int) -> int:
         if not hwnd:
             return 0
-        root = int(cls._user32.GetAncestor(hwnd, cls.GA_ROOT) or hwnd)
-        return root
+        return int(cls._user32.GetAncestor(hwnd, cls.GA_ROOT) or hwnd)
 
     @classmethod
     def get_foreground_window(cls) -> int:
@@ -422,6 +416,41 @@ class WinAPI:
             cls._kernel32.CloseHandle(h_proc)
 
     @classmethod
+    def list_visible_app_exes(cls) -> list[tuple[str, str]]:
+        """Возвращает список (exe_name, window_title) для всех видимых открытых программ."""
+        own_pid = os.getpid()
+        ignored_classes = {
+            "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+            "Windows.UI.Core.CoreWindow", "NotifyIconOverflowWindow",
+        }
+        ignored_exes = {"textinputhost.exe", "shellexperiencehost.exe", "searchhost.exe"}
+        found: dict[str, tuple[str, str]] = {}
+
+        def _enum_cb(hwnd: int, _lparam: int) -> bool:
+            if not cls._user32.IsWindowVisible(hwnd):
+                return True
+            if cls.is_window_cloaked(hwnd):
+                return True
+            if cls.get_window_pid(hwnd) == own_pid:
+                return True
+            if cls.get_window_class(hwnd) in ignored_classes:
+                return True
+            title = cls.get_window_title(hwnd).strip()
+            if not title:
+                return True
+            exe = cls.get_window_exe_name(hwnd).strip()
+            if not exe or exe.lower() in ignored_exes:
+                return True
+            key = exe.lower()
+            if key not in found:
+                found[key] = (exe, title[:55])
+            return True
+
+        cb = _WNDENUMPROC(_enum_cb)
+        cls._user32.EnumWindows(cb, 0)
+        return sorted(found.values(), key=lambda x: x[0].lower())
+
+    @classmethod
     def get_window_physical_rect(cls, hwnd: int) -> Optional[tuple[int, int, int, int]]:
         if not hwnd or not cls._user32.IsWindow(hwnd):
             return None
@@ -443,7 +472,6 @@ class WinAPI:
 
     @classmethod
     def _monitor_screen_mapping(cls, hmon: int):
-        """Сопоставляет HMONITOR (физические координаты) с QScreen (логические координаты Qt)."""
         mi = _MONITORINFOEXW()
         mi.cbSize = ctypes.sizeof(_MONITORINFOEXW)
         if not cls._user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
@@ -481,7 +509,6 @@ class WinAPI:
             return pt.x(), pt.y()
         dpr = float(scr.devicePixelRatio()) or 1.0
         g = scr.geometry()
-        # Ищем физическое начало монитора через MonitorFromPoint по приблизительным координатам
         approx = wintypes.POINT(int(round(pt.x() * dpr)), int(round(pt.y() * dpr)))
         hmon = cls._user32.MonitorFromPoint(approx, cls.MONITOR_DEFAULTTONEAREST)
         mi = _MONITORINFOEXW()
@@ -494,7 +521,6 @@ class WinAPI:
 
     @classmethod
     def get_window_qrect(cls, hwnd: int) -> Optional[QRect]:
-        """Возвращает прямоугольник окна в логических координатах Qt с учётом Per-Monitor DPI."""
         phys = cls.get_window_physical_rect(hwnd)
         if phys is None:
             return None
@@ -522,7 +548,6 @@ class WinAPI:
     def find_window_under_qpoint(
         cls, pt: QPoint, exclude_hwnds: Optional[set[int]] = None
     ) -> int:
-        """Находит верхнее пользовательское окно под логической точкой Qt (обходя собственные окна)."""
         px, py = cls.qt_point_to_physical(pt)
         own_pid = os.getpid()
         excluded = exclude_hwnds or set()
@@ -563,7 +588,6 @@ class WinAPI:
 
     @classmethod
     def is_target_window_foreground_or_owned(cls, target_hwnd: int) -> bool:
-        """Проверяет, активно ли привязанное окно, его дочерний диалог или наше приложение."""
         if not target_hwnd or not cls.is_window_valid(target_hwnd) or cls.is_window_minimized(target_hwnd):
             return False
         fg = cls.get_foreground_window()
@@ -613,7 +637,8 @@ class HotkeyEdit(QLineEdit):
     def __init__(self, initial: str = "", parent=None):
         super().__init__(initial, parent)
         self.setReadOnly(True)
-        self.setPlaceholderText("Нажми комбинацию (Backspace — очистить)")
+        self.setMinimumWidth(118)
+        self.setPlaceholderText("Нажми клавиши...")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def keyPressEvent(self, event) -> None:
@@ -641,6 +666,7 @@ class HotkeyEdit(QLineEdit):
         parts.append(key_name)
         seq = "+".join(parts)
         self.setText(seq)
+        self.setCursorPosition(0)
         self.hotkey_changed.emit(seq)
 
 

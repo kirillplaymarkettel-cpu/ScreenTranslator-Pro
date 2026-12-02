@@ -4,7 +4,7 @@ import time
 import webbrowser
 from typing import Any, Optional
 
-from PyQt6.QtCore import QPointF, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPen
 from PyQt6.QtWidgets import (
     QApplication,
@@ -46,7 +46,7 @@ from core_config import (
     inspect_backup_json,
 )
 from ui_theme import DARK_QSS, LIGHT_QSS, draw_vector_glyph, make_vector_icon
-from win_api import HotkeyEdit
+from win_api import HotkeyEdit, WinAPI
 
 
 # =============================================================================
@@ -59,7 +59,7 @@ class HelpDiagramWidget(QWidget):
     def __init__(self, is_dark: bool = True, parent=None):
         super().__init__(parent)
         self.is_dark = is_dark
-        self.setMinimumHeight(310)
+        self.setMinimumHeight(330)
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
@@ -70,52 +70,100 @@ class HelpDiagramWidget(QWidget):
         bg = QColor("#141820") if self.is_dark else QColor("#ECEFF4")
         card_bg = QColor("#1E2430") if self.is_dark else QColor("#FFFFFF")
         card_brd = QColor("#384354") if self.is_dark else QColor("#C6CFD9")
+        reg_bg = QColor("#182230") if self.is_dark else QColor("#E3F0FC")
         txt_col = QColor("#E6EDF3") if self.is_dark else QColor("#1F2328")
-        sub_col = QColor("#9BA4B0") if self.is_dark else QColor("#57606A")
+        sub_col = QColor("#9BA4B0") if self.is_dark else QColor("#4A5568")
         accent = QColor("#38BDF8") if self.is_dark else QColor("#0969DA")
 
         p.fillRect(self.rect(), bg)
 
-        # Координаты центральной макетной мини-панели
-        bar_w = min(560, w - 60)
+        # Координаты макетной мини-панели и области под ней
+        bar_w = min(660, max(540, w - 48))
         bar_h = 34
-        bar_x = (w - bar_w) // 2
-        bar_y = 92
+        bar_x = (w - bar_w) / 2.0
+        bar_y = 92.0
         bar_rect = QRectF(bar_x, bar_y, bar_w, bar_h)
 
-        # Макетная рамка области ниже панели
-        reg_rect = QRectF(bar_x + 24, bar_y + bar_h + 16, bar_w - 48, 76)
+        reg_w = min(760, max(520, w - 60))
+        reg_x = (w - reg_w) / 2.0
+        reg_rect = QRectF(reg_x, bar_y + bar_h + 18.0, reg_w, 82.0)
 
-        # Рисуем мини-панель
+        # Макет кнопок мини-панели v3.3 слева направо
+        icons_layout = [
+            ("grip", "", 18),
+            ("timer", "Авто − 3с +", 92),
+            ("compact", "", 26),
+            ("font_minus", "", 24),
+            ("font_plus", "", 24),
+            ("eye", "", 26),
+            ("freeze", "", 26),
+            ("pin_win", "", 26),
+            ("shot", "", 26),
+            ("copy_all", "", 26),
+            ("ai", "", 30),
+            ("refresh", "", 26),
+            ("add", "", 26),
+            ("close", "", 26),
+        ]
+
+        gap_btn = 4.0
+        total_items_w = sum(it[2] for it in icons_layout) + gap_btn * (len(icons_layout) - 1)
+        cx = bar_x + max(6.0, (bar_w - total_items_w) / 2.0)
+        item_rects: list[tuple[QRectF, str, str]] = []
+        for glyph, text_lbl, iw in icons_layout:
+            r = QRectF(cx, bar_y + 5.0, float(iw), 24.0)
+            item_rects.append((r, glyph, text_lbl))
+            cx += iw + gap_btn
+
+        # Карточки-выноски (5 сверху, 5 снизу)
+        top_callouts = [
+            (0, "Перетаскивание + ПКМ", "Тяни за ⠿ или пустое место.\nПКМ по панели — все опции"),
+            (1, "Автообновление", "Вкл/выкл + шаг 0.15с..60с.\nАнтимигание для видео"),
+            (3, "Шрифт Aa и A− / A+", "Независимый размер + минимум.\nРегулировка прямо на панели"),
+            (7, "Привязка к окну", "Двигается вместе с окном\nи скрывается при сворачивании"),
+            (10, "ИИ-каскад + статус", "Зел: основной ключ\nЖёлт: резерв • Красн: откат"),
+        ]
+        bot_callouts = [
+            (5, "Глаз (До / После)", "Зажать ЛКМ — оригинал.\nКлик ПКМ — фиксация"),
+            (6, "Заморозка (Стикер)", "ЛКМ — стикер + кадрирование.\nПКМ — 4 фона и размытие"),
+            (8, "Скриншот области", "Копирует картинку и файл\n(Ctrl+V везде + проводник)"),
+            (9, "Копировать текст", "Весь перевод / оригинал\nобласти в 1 клик"),
+            (12, "＋ / ✕ Области", "Несколько областей сразу.\nРанние области имеют приоритет"),
+        ]
+
+        def compute_callout_rects(items: list[tuple[int, str, str]], y_card: float) -> list[tuple[QRectF, int, str, str]]:
+            n = len(items)
+            margin = 14.0
+            gap = 10.0
+            card_w = (w - 2.0 * margin - (n - 1) * gap) / n
+            card_h = 58.0
+            out: list[tuple[QRectF, int, str, str]] = []
+            for idx, (btn_i, title, body) in enumerate(items):
+                x_c = margin + idx * (card_w + gap)
+                out.append((QRectF(x_c, y_card, card_w, card_h), btn_i, title, body))
+            return out
+
+        top_cards = compute_callout_rects(top_callouts, 12.0)
+        bot_cards = compute_callout_rects(bot_callouts, reg_rect.bottom() + 18.0)
+
+        # 1. Сначала рисуем пунктирные линии выносок (под макетной рамкой — не режут текст!)
+        p.setPen(QPen(accent, 1.3, Qt.PenStyle.DashLine))
+        for cr, btn_i, _, _ in top_cards:
+            bx = item_rects[btn_i][0].center().x()
+            p.drawLine(QPointF(cr.center().x(), cr.bottom()), QPointF(bx, bar_rect.top()))
+        for cr, btn_i, _, _ in bot_cards:
+            bx = item_rects[btn_i][0].center().x()
+            p.drawLine(QPointF(cr.center().x(), cr.top()), QPointF(bx, bar_rect.bottom()))
+
+        # 2. Рисуем мини-панель
         p.setBrush(QColor("#161A22"))
         p.setPen(QPen(QColor("#00B4FF"), 1.6))
         p.drawRoundedRect(bar_rect, 6, 6)
 
-        # Элементы мини-панели слева направо
-        icons_layout = [
-            ("grip", "⠿ Тащить", 20, "Перетаскивание области\nПКМ по панели — полное меню"),
-            ("refresh", "Авто − 3с +", 92, "Автообновление и интервал\nот 0.15с (видео) до 60с"),
-            ("compact", "Aa", 28, "Компактный шрифт\nпод узкие кнопки (3ds Max)"),
-            ("eye", "", 28, "До/После: зажать ЛКМ — скрыть;\nклик ПКМ — фиксация"),
-            ("freeze", "", 28, "Заморозка (стикер):\nЛКМ — вкл/выкл; ПКМ — 4 фона"),
-            ("pin_win", "", 28, "Привязка к окну (HWND):\nдвигается и скрывается с окном"),
-            ("shot", "", 28, "Скриншот области\n(в буфер и/или файл PNG)"),
-            ("copy_all", "", 28, "Копировать весь текст\nэтой области"),
-            ("ai", "", 32, "ИИ-перевод + точка:\nЗел/Жёлт/Красн статус ключей"),
-            ("refresh", "", 26, "Обновить перевод сейчас"),
-            ("add", "", 26, "Добавить ещё область"),
-            ("close", "", 26, "Закрыть эту область"),
-        ]
-
-        total_items_w = sum(it[2] + 5 for it in icons_layout)
-        cx = bar_x + max(6, (bar_w - total_items_w) / 2)
-        item_centers: list[tuple[float, str, str]] = []
-
-        for glyph, text_lbl, iw, desc in icons_layout:
-            r = QRectF(cx, bar_y + 5, iw, 24)
+        for r, glyph, text_lbl in item_rects:
             if glyph == "grip":
-                draw_vector_glyph(p, QRectF(r.x() + 2, r.y() + 4, 16, 16), "grip", "#79C0FF")
-            elif text_lbl == "Авто − 3с +":
+                draw_vector_glyph(p, QRectF(r.x() + 1, r.y() + 4, 16, 16), "grip", "#79C0FF")
+            elif text_lbl:
                 p.setBrush(QColor("#232935"))
                 p.setPen(QPen(QColor("#414C5E"), 1))
                 p.drawRoundedRect(r, 4, 4)
@@ -139,70 +187,20 @@ class HelpDiagramWidget(QWidget):
                     p.setBrush(QColor("#22C55E"))
                     p.setPen(Qt.PenStyle.NoPen)
                     p.drawEllipse(QRectF(r.right() - 7, r.top() + 2, 5, 5))
-            item_centers.append((r.center().x(), glyph, desc))
-            cx += iw + 5
 
-        # Рисуем карточки-выноски (5 сверху, 5 снизу + подсказка по рамке)
-        top_callouts = [
-            (0, "Перетаскивание + ПКМ", "Тяни за ⠿ или пустое место.\nПКМ по панели — все опции"),
-            (1, "Автообновление", "Вкл/выкл + шаг 0.15с..60с.\nАнтимигание для видео"),
-            (3, "Глаз (До / После)", "Зажать ЛКМ — оригинал.\nКлик ПКМ — фиксация"),
-            (5, "Привязка к окну", "Двигается вместе с окном\nи скрывается при сворачивании"),
-            (8, "ИИ-каскад + статус", "Зел: основной ключ\nЖёлт: резерв • Красн: откат"),
-        ]
-        bot_callouts = [
-            (2, "Компактный Aa", "Автоподгон шрифта\nпод узкие кнопки UI"),
-            (4, "Заморозка (Стикер)", "ЛКМ — стикер + кадрирование.\nПКМ — 4 стиля фона"),
-            (6, "Скриншот области", "Копирует картинку и файл\n(Ctrl+V везде + проводник)"),
-            (7, "Копировать текст", "Весь перевод / оригинал\nобласти в 1 клик"),
-            (10, "＋ / ✕ Области", "Несколько областей сразу.\nРанние области имеют приоритет"),
-        ]
+        # Точки привязки стрелок на границе мини-панели
+        p.setBrush(accent)
+        p.setPen(Qt.PenStyle.NoPen)
+        for _, btn_i, _, _ in top_cards:
+            p.drawEllipse(QPointF(item_rects[btn_i][0].center().x(), bar_rect.top()), 3.0, 3.0)
+        for _, btn_i, _, _ in bot_cards:
+            p.drawEllipse(QPointF(item_rects[btn_i][0].center().x(), bar_rect.bottom()), 3.0, 3.0)
 
-        def draw_callout_row(items, y_card: float, is_top: bool) -> None:
-            n = len(items)
-            margin = 14
-            gap = 10
-            card_w = (w - 2 * margin - (n - 1) * gap) / n
-            card_h = 58
-            for idx, (btn_i, title, body) in enumerate(items):
-                x_c = margin + idx * (card_w + gap)
-                cr = QRectF(x_c, y_card, card_w, card_h)
-                p.setBrush(card_bg)
-                p.setPen(QPen(card_brd, 1.2))
-                p.drawRoundedRect(cr, 6, 6)
-
-                p.setPen(accent)
-                p.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
-                p.drawText(
-                    QRectF(x_c + 7, y_card + 4, card_w - 14, 18),
-                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                    title,
-                )
-                p.setPen(txt_col)
-                p.setFont(QFont("Segoe UI", 8))
-                p.drawText(
-                    QRectF(x_c + 7, y_card + 22, card_w - 14, 32),
-                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
-                    body,
-                )
-
-                # Стрелка-выноска к кнопке
-                bx = item_centers[btn_i][0]
-                start_pt = QPointF(cr.center().x(), cr.bottom() if is_top else cr.top())
-                end_pt = QPointF(bx, bar_rect.top() if is_top else bar_rect.bottom())
-                p.setPen(QPen(accent, 1.3, Qt.PenStyle.DashLine))
-                p.drawLine(start_pt, end_pt)
-                p.setBrush(accent)
-                p.setPen(Qt.PenStyle.NoPen)
-                p.drawEllipse(end_pt, 3.0, 3.0)
-
-        draw_callout_row(top_callouts, 12, True)
-
-        # Макетная рамка области
-        p.setBrush(QColor(0, 180, 255, 22))
+        # 3. Непрозрачная макетная рамка области (перекрывает проходящие сзади линии выносок)
+        p.setBrush(reg_bg)
         p.setPen(QPen(QColor("#00B4FF"), 2))
         p.drawRect(reg_rect)
-        # Уголки ресайза
+
         p.setBrush(QColor("#38BDF8"))
         p.setPen(Qt.PenStyle.NoPen)
         for ux, uy in (
@@ -216,19 +214,40 @@ class HelpDiagramWidget(QWidget):
         p.setPen(txt_col)
         p.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
         p.drawText(
-            reg_rect.adjusted(10, 6, -10, -28),
-            Qt.AlignmentFlag.AlignCenter,
+            reg_rect.adjusted(14, 8, -14, -46),
+            Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
             "Полая рамка области: центр 100% сквозной для кликов в программу под ней",
         )
         p.setPen(sub_col)
         p.setFont(QFont("Segoe UI", 8))
         p.drawText(
-            reg_rect.adjusted(10, 36, -10, -6),
-            Qt.AlignmentFlag.AlignCenter,
-            "Тяни грани и углы для ресайза (в заморозке ❄ — кадрирование без повторного OCR)  •  ПКМ по слову с модификатором — правка в словаре",
+            reg_rect.adjusted(14, 36, -14, -6),
+            Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+            "Тяни грани и углы для ресайза (в заморозке — кадрирование без повторного OCR, "
+            "матовое стекло переснимает фон после переноса)  •  ПКМ по слову с модификатором — правка в словаре",
         )
 
-        draw_callout_row(bot_callouts, reg_rect.bottom() + 18, False)
+        # 4. Карточки-пояснения
+        for cards in (top_cards, bot_cards):
+            for cr, _btn_i, title, body in cards:
+                p.setBrush(card_bg)
+                p.setPen(QPen(card_brd, 1.2))
+                p.drawRoundedRect(cr, 6, 6)
+
+                p.setPen(accent)
+                p.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+                p.drawText(
+                    QRectF(cr.x() + 7, cr.y() + 4, cr.width() - 14, 18),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    title,
+                )
+                p.setPen(txt_col)
+                p.setFont(QFont("Segoe UI", 8))
+                p.drawText(
+                    QRectF(cr.x() + 7, cr.y() + 22, cr.width() - 14, 34),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+                    body,
+                )
 
 
 class InteractiveHelpDialog(QDialog):
@@ -242,6 +261,10 @@ class InteractiveHelpDialog(QDialog):
         self.cfg = copy.deepcopy(cfg)
         self.is_dark = self.cfg.get("theme", "dark") != "light"
         self.setWindowTitle(f"{APP_NAME} — Интерактивная Помощь и Горячие клавиши")
+        # Поверх обычных и замороженных оверлеев, чтобы справку ничего не перекрывало
+        self.setWindowFlags(
+            self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint
+        )
         self.setStyleSheet(DARK_QSS if self.is_dark else LIGHT_QSS)
 
         scr = QGuiApplication.primaryScreen().availableGeometry()
@@ -255,7 +278,6 @@ class InteractiveHelpDialog(QDialog):
         root.setContentsMargins(12, 10, 12, 10)
         root.setSpacing(8)
 
-        # Заголовок + переключатель тестового оверлея
         top_bar = QHBoxLayout()
         lbl_title = QLabel(f"Интерактивная схема управления {APP_NAME}")
         lbl_title.setStyleSheet("font-size: 15px; font-weight: bold;")
@@ -279,11 +301,9 @@ class InteractiveHelpDialog(QDialog):
         lay = QVBoxLayout(content)
         lay.setSpacing(10)
 
-        # Верхняя часть — наглядная схема
         self.diagram = HelpDiagramWidget(is_dark=self.is_dark)
         lay.addWidget(self.diagram)
 
-        # Нижняя часть — живые поля всех 14 горячих клавиш и модификаторов выделения
         bottom_split = QHBoxLayout()
 
         grp_hk = QGroupBox("Все горячие клавиши (кликни и нажми комбинацию • Backspace — очистить)")
@@ -293,6 +313,8 @@ class InteractiveHelpDialog(QDialog):
             col_off = 0 if idx < half else 2
             row_i = idx if idx < half else idx - half
             ed = HotkeyEdit(str(self.cfg.get(key, "")))
+            ed.setMinimumWidth(130)
+            ed.setCursorPosition(0)
             ed.hotkey_changed.connect(lambda seq, k=key: self._on_hotkey_edited(k, seq))
             self._hk_edits[key] = ed
             gh.addWidget(QLabel(title + ":"), row_i, col_off)
@@ -360,12 +382,12 @@ class InteractiveHelpDialog(QDialog):
             cmb.blockSignals(False)
 
     def _on_hotkey_edited(self, changed_key: str, new_seq: str) -> None:
-        """Автоматический обмен значениями при совпадении с другим хоткеем."""
         old_val = str(self.cfg.get(changed_key, ""))
         if new_seq:
             for other_key, ed in self._hk_edits.items():
                 if other_key != changed_key and ed.text().strip().upper() == new_seq.upper():
                     ed.setText(old_val)
+                    ed.setCursorPosition(0)
                     self.cfg[other_key] = old_val
                     break
         self.cfg[changed_key] = new_seq
@@ -413,15 +435,16 @@ class InteractiveHelpDialog(QDialog):
 class DictionaryEditorDialog(QDialog):
     """Редактор dictionary_cache.json с поиском, правкой терминов, откатом и удалением."""
 
-    entry_updated = pyqtSignal(str, str, bool)  # original, active_translation, is_custom
+    entry_updated = pyqtSignal(str, str, bool)
 
     def __init__(self, cache: DictionaryCache, is_dark: bool = True, parent=None):
         super().__init__(parent)
         self.cache = cache
         self.is_dark = is_dark
         self.setWindowTitle(f"{APP_NAME} — Редактор словаря-кэша")
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
         self.setStyleSheet(DARK_QSS if is_dark else LIGHT_QSS)
-        self.resize(840, 560)
+        self.resize(900, 580)
         self._all_rows: list[dict[str, Any]] = []
         self._visible_rows: list[dict[str, Any]] = []
 
@@ -453,11 +476,16 @@ class DictionaryEditorDialog(QDialog):
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
+        self.table.setColumnWidth(0, 92)
+        self.table.setColumnWidth(4, 112)
+
         self.table.cellDoubleClicked.connect(lambda _r, _c: self._edit_selected())
         lay.addWidget(self.table, 1)
 
@@ -505,11 +533,14 @@ class DictionaryEditorDialog(QDialog):
         self._visible_rows = filtered
         self.table.setRowCount(len(filtered))
         for r_i, row in enumerate(filtered):
-            self.table.setItem(r_i, 0, QTableWidgetItem(row["bucket"]))
+            it_pair = QTableWidgetItem(row["bucket"])
+            it_pair.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.table.setItem(r_i, 0, it_pair)
             self.table.setItem(r_i, 1, QTableWidgetItem(row["original"]))
             self.table.setItem(r_i, 2, QTableWidgetItem(row["machine"]))
             self.table.setItem(r_i, 3, QTableWidgetItem(row["custom"] if row["is_custom"] else "—"))
             st_item = QTableWidgetItem("Правка" if row["is_custom"] else "Машинный")
+            st_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             if row["is_custom"]:
                 st_item.setForeground(QColor("#F59E0B"))
             self.table.setItem(r_i, 4, st_item)
@@ -586,7 +617,9 @@ class SupportAuthorDialog(QDialog):
         self.is_dark = is_dark
         self.setWindowTitle(f"О программе / Поддержать автора — {APP_NAME}")
         self.setStyleSheet(DARK_QSS if is_dark else LIGHT_QSS)
-        self.resize(560, 520)
+        self.resize(580, 540)
+        self._value_edits: list[QLineEdit] = []
+        self._copy_timers: dict[QPushButton, QTimer] = {}
 
         lay = QVBoxLayout(self)
         lay.setSpacing(10)
@@ -616,8 +649,11 @@ class SupportAuthorDialog(QDialog):
                 gl.addWidget(QLabel(f"{label}:"), idx, 0)
                 ed = QLineEdit(value)
                 ed.setReadOnly(True)
+                ed.setCursorPosition(0)
+                self._value_edits.append(ed)
+
                 btn_cp = QPushButton("Копировать")
-                btn_cp.setFixedWidth(100)
+                btn_cp.setFixedWidth(110)
                 btn_cp.clicked.connect(
                     lambda _ch, v=value, b=btn_cp: self._copy_value(v, b)
                 )
@@ -633,10 +669,27 @@ class SupportAuthorDialog(QDialog):
         btn_close.clicked.connect(self.close)
         lay.addWidget(btn_close, alignment=Qt.AlignmentFlag.AlignRight)
 
+        # Гарантированный сброс горизонтальной прокрутки всех полей после показа (фикс TON/BTC)
+        reset_timer = QTimer(self)
+        reset_timer.setSingleShot(True)
+        reset_timer.timeout.connect(self._reset_cursors_to_start)
+        reset_timer.start(0)
+
+    def _reset_cursors_to_start(self) -> None:
+        for ed in self._value_edits:
+            ed.home(False)
+            ed.setCursorPosition(0)
+
     def _copy_value(self, value: str, btn: QPushButton) -> None:
         QApplication.clipboard().setText(value)
         btn.setText("✓ Скопировано")
-        QTimer.singleShot(1100, lambda: btn.setText("Копировать"))
+        timer = self._copy_timers.get(btn)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(lambda b=btn: b.setText("Копировать"))
+            self._copy_timers[btn] = timer
+        timer.start(1100)
 
 
 # =============================================================================
@@ -869,7 +922,7 @@ class AIKeyEditDialog(QDialog):
         self.is_dark = is_dark
         self.setWindowTitle("Редактировать ИИ-ключ" if existing else "Добавить ИИ-ключ в каскад")
         self.setStyleSheet(DARK_QSS if is_dark else LIGHT_QSS)
-        self.resize(520, 380)
+        self.resize(540, 390)
         self._existing = copy.deepcopy(existing) if existing else None
 
         lay = QVBoxLayout(self)
@@ -912,7 +965,6 @@ class AIKeyEditDialog(QDialog):
         form.addWidget(self.chk_enabled, 5, 1, 1, 2)
         lay.addLayout(form)
 
-        # Блок-инструкция «Где взять бесплатный ключ?»
         grp_guide = QGroupBox("Инструкция в 3 шага")
         gg = QVBoxLayout(grp_guide)
         self.lbl_guide = QLabel()
@@ -949,6 +1001,9 @@ class AIKeyEditDialog(QDialog):
         else:
             self._on_provider_changed()
 
+        self.ed_key.setCursorPosition(0)
+        self.ed_url.setCursorPosition(0)
+
     def _current_preset(self) -> dict[str, Any]:
         pid = str(self.cmb_provider.currentData())
         return AI_PROVIDERS_MAP.get(pid, AI_PROVIDERS_MAP["custom"])
@@ -963,6 +1018,7 @@ class AIKeyEditDialog(QDialog):
         self.ed_name.setText(p["name"])
         self.ed_model.setText(p["default_model"])
         self.ed_url.setText(p["base_url"])
+        self.ed_url.setCursorPosition(0)
         self._update_guide_only()
 
     def _open_provider_site(self) -> None:
@@ -987,3 +1043,98 @@ class AIKeyEditDialog(QDialog):
             "api_type": p["api_type"],
             "enabled": self.chk_enabled.isChecked(),
         }
+
+
+# =============================================================================
+# 6. ДИАЛОГ ПРИВЯЗКИ ПРОФИЛЯ К .EXE (ВЫБОР ИЗ АКТИВНЫХ ОКОН В 1 КЛИК)
+# =============================================================================
+
+class ProfileExeBindDialog(QDialog):
+    """Выбор процесса программы из выпадающего списка открытых окон или ручной ввод."""
+
+    def __init__(
+        self,
+        profile_name: str,
+        current_exe: str = "",
+        is_dark: bool = True,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.is_dark = is_dark
+        self.setWindowTitle(f"Привязка профиля «{profile_name}» к программе (.exe)")
+        self.setStyleSheet(DARK_QSS if is_dark else LIGHT_QSS)
+        self.resize(480, 200)
+
+        lay = QVBoxLayout(self)
+        lay.setSpacing(10)
+
+        lbl = QLabel(
+            "Выбери открытую программу из списка или введи имя процесса вручную "
+            "(например, <b>3dsmax.exe</b>):"
+        )
+        lbl.setWordWrap(True)
+        lay.addWidget(lbl)
+
+        row_cmb = QHBoxLayout()
+        self.cmb_apps = QComboBox()
+        self.cmb_apps.currentIndexChanged.connect(self._on_app_picked)
+
+        icon_col = "#FFFFFF" if is_dark else "#1F2328"
+        self.btn_refresh = QPushButton()
+        self.btn_refresh.setFixedSize(30, 28)
+        self.btn_refresh.setIcon(make_vector_icon("refresh", icon_col, 15))
+        self.btn_refresh.setIconSize(QSize(15, 15))
+        self.btn_refresh.setToolTip("Обновить список открытых программ")
+        self.btn_refresh.clicked.connect(self._reload_apps)
+
+        row_cmb.addWidget(self.cmb_apps, 1)
+        row_cmb.addWidget(self.btn_refresh)
+        lay.addLayout(row_cmb)
+
+        row_ed = QHBoxLayout()
+        row_ed.addWidget(QLabel("Имя .exe:"))
+        self.ed_exe = QLineEdit(current_exe.strip())
+        self.ed_exe.setPlaceholderText("Пусто — отвязать профиль от программы")
+        row_ed.addWidget(self.ed_exe, 1)
+
+        btn_clear = QPushButton("Отвязать")
+        btn_clear.clicked.connect(lambda: self.ed_exe.setText(""))
+        row_ed.addWidget(btn_clear)
+        lay.addLayout(row_ed)
+
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        btn_ok = QPushButton("Сохранить")
+        btn_ok.setStyleSheet(
+            "QPushButton { background: #1F6FEB; color: white; border-color: #388BFD; font-weight: bold; }"
+        )
+        btn_ok.clicked.connect(self.accept)
+        btn_cancel = QPushButton("Отмена")
+        btn_cancel.clicked.connect(self.reject)
+        btns.addWidget(btn_ok)
+        btns.addWidget(btn_cancel)
+        lay.addLayout(btns)
+
+        self._reload_apps()
+
+    def _reload_apps(self) -> None:
+        self.cmb_apps.blockSignals(True)
+        self.cmb_apps.clear()
+        self.cmb_apps.addItem("— Выбрать из открытых окон —", "")
+        apps = WinAPI.list_visible_app_exes()
+        cur_low = self.ed_exe.text().strip().lower()
+        select_idx = 0
+        for idx, (exe, title) in enumerate(apps, start=1):
+            self.cmb_apps.addItem(f"{exe}  —  {title}", exe)
+            if cur_low and exe.lower() == cur_low:
+                select_idx = idx
+        self.cmb_apps.setCurrentIndex(select_idx)
+        self.cmb_apps.blockSignals(False)
+
+    def _on_app_picked(self, idx: int) -> None:
+        exe = str(self.cmb_apps.itemData(idx) or "").strip()
+        if exe:
+            self.ed_exe.setText(exe)
+
+    def selected_exe(self) -> str:
+        return self.ed_exe.text().strip()

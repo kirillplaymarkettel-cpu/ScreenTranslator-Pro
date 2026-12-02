@@ -3,7 +3,6 @@ from typing import Optional
 
 from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import (
-    QBrush,
     QColor,
     QFont,
     QGuiApplication,
@@ -219,7 +218,6 @@ QScrollBar::handle:vertical:hover { background: #8C959F; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
 """
 
-# Изолированный тёмный стиль мини-панели (не зависит от светлой темы главного окна!)
 MINI_BAR_QSS = """
 #barFrame {
     background-color: rgba(22, 26, 34, 242);
@@ -381,7 +379,7 @@ class FluentIndicatorStyle(QProxyStyle):
 
 
 # =============================================================================
-# МОНОХРОМНЫЕ ВЕКТОРНЫЕ ИКОНКИ (QPainter)
+# МОНОХРОМНЫЕ ВЕКТОРНЫЕ ИКОНКИ v3.3 (ЧЁТКИЕ СИЛУЭТЫ ЧЕРЕЗ QPainter)
 # =============================================================================
 
 _ICON_CACHE: dict[tuple[str, str, int], QIcon] = {}
@@ -409,11 +407,11 @@ def draw_vector_glyph(painter: QPainter, rect: QRectF, name: str, color: str = "
                 painter.drawEllipse(QPointF(x + w * gx, y + h * gy), r, r)
 
     elif name == "minus":
-        painter.drawLine(QPointF(x + w * 0.24, cy), QPointF(x + w * 0.76, cy))
+        painter.drawLine(QPointF(x + w * 0.22, cy), QPointF(x + w * 0.78, cy))
 
     elif name in ("plus", "add"):
-        painter.drawLine(QPointF(x + w * 0.24, cy), QPointF(x + w * 0.76, cy))
-        painter.drawLine(QPointF(cx, y + h * 0.24), QPointF(cx, y + h * 0.76))
+        painter.drawLine(QPointF(x + w * 0.22, cy), QPointF(x + w * 0.78, cy))
+        painter.drawLine(QPointF(cx, y + h * 0.22), QPointF(cx, y + h * 0.78))
 
     elif name == "close":
         painter.drawLine(QPointF(x + w * 0.26, y + h * 0.26), QPointF(x + w * 0.74, y + h * 0.74))
@@ -427,6 +425,21 @@ def draw_vector_glyph(painter: QPainter, rect: QRectF, name: str, color: str = "
         font = QFont("Segoe UI", max(7, int(min(w, h) * 0.56)), QFont.Weight.Bold)
         painter.setFont(font)
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "Aa")
+
+    elif name == "font_minus":
+        font = QFont("Segoe UI", max(7, int(min(w, h) * 0.55)), QFont.Weight.Bold)
+        painter.setFont(font)
+        painter.drawText(QRectF(x, y + h * 0.08, w * 0.66, h * 0.88), Qt.AlignmentFlag.AlignCenter, "A")
+        painter.setPen(QPen(col, max(1.5, stroke * 1.05), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(QPointF(x + w * 0.62, y + h * 0.34), QPointF(x + w * 0.92, y + h * 0.34))
+
+    elif name == "font_plus":
+        font = QFont("Segoe UI", max(7, int(min(w, h) * 0.55)), QFont.Weight.Bold)
+        painter.setFont(font)
+        painter.drawText(QRectF(x, y + h * 0.08, w * 0.66, h * 0.88), Qt.AlignmentFlag.AlignCenter, "A")
+        painter.setPen(QPen(col, max(1.5, stroke * 1.05), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(QPointF(x + w * 0.62, y + h * 0.34), QPointF(x + w * 0.92, y + h * 0.34))
+        painter.drawLine(QPointF(x + w * 0.77, y + h * 0.19), QPointF(x + w * 0.77, y + h * 0.49))
 
     elif name == "ai":
         font = QFont("Segoe UI", max(7, int(min(w, h) * 0.52)), QFont.Weight.ExtraBold)
@@ -451,7 +464,6 @@ def draw_vector_glyph(painter: QPainter, rect: QRectF, name: str, color: str = "
             rad = math.radians(deg)
             dx, dy = math.cos(rad) * r, math.sin(rad) * r
             painter.drawLine(QPointF(cx - dx, cy - dy), QPointF(cx + dx, cy + dy))
-            # Мелкие ветви на концах снежинки
             for sign in (-1, 1):
                 bx, by = cx + sign * dx * 0.68, cy + sign * dy * 0.68
                 for branch_deg in (deg + 42, deg - 42):
@@ -463,7 +475,6 @@ def draw_vector_glyph(painter: QPainter, rect: QRectF, name: str, color: str = "
                     )
 
     elif name == "pin_win":
-        # Скрепка
         path = QPainterPath()
         path.moveTo(x + w * 0.64, y + h * 0.30)
         path.lineTo(x + w * 0.35, y + h * 0.59)
@@ -474,31 +485,69 @@ def draw_vector_glyph(painter: QPainter, rect: QRectF, name: str, color: str = "
         painter.drawPath(path)
 
     elif name == "shot":
-        # Фотоаппарат
-        body = QRectF(x + w * 0.14, y + h * 0.30, w * 0.72, h * 0.50)
+        # Чёткий силуэт фотоаппарата: широкий корпус, выступ видоискателя, крупный объектив и точка вспышки
+        body = QRectF(x + w * 0.10, y + h * 0.30, w * 0.80, h * 0.54)
+        painter.setPen(QPen(col, max(1.5, stroke), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         painter.drawRoundedRect(body, 2.2, 2.2)
-        top_poly = QPolygonF([
-            QPointF(x + w * 0.32, y + h * 0.30),
-            QPointF(x + w * 0.39, y + h * 0.19),
-            QPointF(x + w * 0.61, y + h * 0.19),
-            QPointF(x + w * 0.68, y + h * 0.30),
+        bump = QPolygonF([
+            QPointF(x + w * 0.30, y + h * 0.30),
+            QPointF(x + w * 0.38, y + h * 0.17),
+            QPointF(x + w * 0.62, y + h * 0.17),
+            QPointF(x + w * 0.70, y + h * 0.30),
         ])
-        painter.drawPolyline(top_poly)
-        painter.drawEllipse(QPointF(cx, y + h * 0.55), w * 0.15, h * 0.15)
+        painter.setBrush(col)
+        painter.drawPolygon(bump)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(QPointF(cx, y + h * 0.57), w * 0.18, h * 0.18)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(col)
+        painter.drawEllipse(QPointF(x + w * 0.77, y + h * 0.41), w * 0.055, h * 0.055)
 
     elif name == "copy_all":
-        # Два листа (копирование)
-        back = QRectF(x + w * 0.34, y + h * 0.16, w * 0.46, h * 0.54)
-        front = QRectF(x + w * 0.20, y + h * 0.30, w * 0.46, h * 0.54)
-        painter.drawRoundedRect(back, 1.8, 1.8)
+        # Два контрастных листа документа с видимыми строками текста
+        back = QPainterPath()
+        back.moveTo(x + w * 0.34, y + h * 0.24)
+        back.lineTo(x + w * 0.34, y + h * 0.12)
+        back.lineTo(x + w * 0.84, y + h * 0.12)
+        back.lineTo(x + w * 0.84, y + h * 0.68)
+        back.lineTo(x + w * 0.70, y + h * 0.68)
+        painter.drawPath(back)
+
+        front = QRectF(x + w * 0.16, y + h * 0.28, w * 0.52, h * 0.60)
         painter.drawRoundedRect(front, 1.8, 1.8)
+        line_pen = QPen(col, max(1.2, stroke * 0.85), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        painter.setPen(line_pen)
+        painter.drawLine(QPointF(x + w * 0.26, y + h * 0.46), QPointF(x + w * 0.58, y + h * 0.46))
+        painter.drawLine(QPointF(x + w * 0.26, y + h * 0.62), QPointF(x + w * 0.58, y + h * 0.62))
+        painter.drawLine(QPointF(x + w * 0.26, y + h * 0.76), QPointF(x + w * 0.48, y + h * 0.76))
 
     elif name == "refresh":
-        arc_rect = QRectF(x + w * 0.20, y + h * 0.20, w * 0.60, h * 0.60)
-        painter.drawArc(arc_rect, 40 * 16, 285 * 16)
-        # Стрелка
-        painter.drawLine(QPointF(x + w * 0.74, y + h * 0.18), QPointF(x + w * 0.76, y + h * 0.37))
-        painter.drawLine(QPointF(x + w * 0.58, y + h * 0.33), QPointF(x + w * 0.76, y + h * 0.37))
+        # Круговая стрелка с крупным заполненным треугольным наконечником (чётко отличается от буквы C)
+        arc_rect = QRectF(x + w * 0.17, y + h * 0.17, w * 0.66, h * 0.66)
+        painter.setPen(QPen(col, max(1.6, stroke * 1.15), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawArc(arc_rect, 48 * 16, 285 * 16)
+        arrow = QPolygonF([
+            QPointF(x + w * 0.86, y + h * 0.14),
+            QPointF(x + w * 0.86, y + h * 0.44),
+            QPointF(x + w * 0.56, y + h * 0.39),
+        ])
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(col)
+        painter.drawPolygon(arrow)
+
+    elif name == "timer":
+        # Часы / таймер автообновления
+        painter.drawEllipse(QRectF(x + w * 0.16, y + h * 0.18, w * 0.68, h * 0.68))
+        painter.drawLine(QPointF(cx, y + h * 0.52), QPointF(cx, y + h * 0.30))
+        painter.drawLine(QPointF(cx, y + h * 0.52), QPointF(x + w * 0.66, y + h * 0.58))
+        painter.drawLine(QPointF(x + w * 0.38, y + h * 0.10), QPointF(x + w * 0.62, y + h * 0.10))
+
+    elif name == "globe":
+        # Глобус для «Режим перевода и ИИ»
+        r = QRectF(x + w * 0.15, y + h * 0.15, w * 0.70, h * 0.70)
+        painter.drawEllipse(r)
+        painter.drawEllipse(QRectF(x + w * 0.33, y + h * 0.15, w * 0.34, h * 0.70))
+        painter.drawLine(QPointF(x + w * 0.16, cy), QPointF(x + w * 0.84, cy))
 
     elif name == "settings":
         r_in = min(w, h) * 0.15
@@ -529,7 +578,6 @@ def draw_vector_glyph(painter: QPainter, rect: QRectF, name: str, color: str = "
             )
 
     elif name == "moon":
-        path = QPainterPath()
         outer = QPainterPath()
         outer.addEllipse(QPointF(cx, cy), min(w, h) * 0.34, min(w, h) * 0.34)
         inner = QPainterPath()
@@ -540,7 +588,6 @@ def draw_vector_glyph(painter: QPainter, rect: QRectF, name: str, color: str = "
         painter.drawPath(path)
 
     elif name == "pin":
-        # Кнопка-гвоздик
         painter.drawLine(QPointF(x + w * 0.34, y + h * 0.22), QPointF(x + w * 0.66, y + h * 0.22))
         painter.drawLine(QPointF(x + w * 0.39, y + h * 0.22), QPointF(x + w * 0.34, y + h * 0.54))
         painter.drawLine(QPointF(x + w * 0.61, y + h * 0.22), QPointF(x + w * 0.66, y + h * 0.54))
@@ -561,8 +608,7 @@ def draw_vector_glyph(painter: QPainter, rect: QRectF, name: str, color: str = "
 
     elif name == "region":
         r = QRectF(x + w * 0.18, y + h * 0.22, w * 0.64, h * 0.56)
-        pen_dash = QPen(col, stroke, Qt.PenStyle.DashLine)
-        painter.setPen(pen_dash)
+        painter.setPen(QPen(col, stroke, Qt.PenStyle.DashLine))
         painter.drawRect(r)
 
     elif name == "fullscreen":
@@ -598,34 +644,6 @@ def draw_vector_glyph(painter: QPainter, rect: QRectF, name: str, color: str = "
         painter.drawRect(QRectF(x + w * 0.28, y + h * 0.28, w * 0.44, h * 0.54))
         painter.drawLine(QPointF(x + w * 0.43, y + h * 0.40), QPointF(x + w * 0.43, y + h * 0.70))
         painter.drawLine(QPointF(x + w * 0.57, y + h * 0.40), QPointF(x + w * 0.57, y + h * 0.70))
-
-    elif name == "download":
-        painter.drawLine(QPointF(cx, y + h * 0.18), QPointF(cx, y + h * 0.64))
-        painter.drawLine(QPointF(x + w * 0.32, y + h * 0.46), QPointF(cx, y + h * 0.64))
-        painter.drawLine(QPointF(x + w * 0.68, y + h * 0.46), QPointF(cx, y + h * 0.64))
-        painter.drawLine(QPointF(x + w * 0.20, y + h * 0.80), QPointF(x + w * 0.80, y + h * 0.80))
-
-    elif name == "upload":
-        painter.drawLine(QPointF(cx, y + h * 0.64), QPointF(cx, y + h * 0.18))
-        painter.drawLine(QPointF(x + w * 0.32, y + h * 0.36), QPointF(cx, y + h * 0.18))
-        painter.drawLine(QPointF(x + w * 0.68, y + h * 0.36), QPointF(cx, y + h * 0.18))
-        painter.drawLine(QPointF(x + w * 0.20, y + h * 0.80), QPointF(x + w * 0.80, y + h * 0.80))
-
-    elif name == "up":
-        painter.drawLine(QPointF(x + w * 0.24, y + h * 0.64), QPointF(cx, y + h * 0.34))
-        painter.drawLine(QPointF(cx, y + h * 0.34), QPointF(x + w * 0.76, y + h * 0.64))
-
-    elif name == "down":
-        painter.drawLine(QPointF(x + w * 0.24, y + h * 0.36), QPointF(cx, y + h * 0.66))
-        painter.drawLine(QPointF(cx, y + h * 0.66), QPointF(x + w * 0.76, y + h * 0.36))
-
-    elif name == "left":
-        painter.drawLine(QPointF(x + w * 0.64, y + h * 0.24), QPointF(x + w * 0.34, cy))
-        painter.drawLine(QPointF(x + w * 0.34, cy), QPointF(x + w * 0.64, y + h * 0.76))
-
-    elif name == "right":
-        painter.drawLine(QPointF(x + w * 0.36, y + h * 0.24), QPointF(x + w * 0.66, cy))
-        painter.drawLine(QPointF(x + w * 0.66, cy), QPointF(x + w * 0.36, y + h * 0.76))
 
     elif name == "quit":
         painter.drawArc(QRectF(x + w * 0.20, y + h * 0.24, w * 0.60, h * 0.60), 125 * 16, 290 * 16)
@@ -693,7 +711,7 @@ class IntCounter(QWidget):
         if suffix:
             self.spin.setSuffix(suffix)
         self.spin.setFixedHeight(26)
-        self.spin.setMinimumWidth(52)
+        self.spin.setMinimumWidth(54)
         self.spin.valueChanged.connect(self.valueChanged.emit)
 
         self.btn_plus = QPushButton()
@@ -831,7 +849,9 @@ class ScreenEyedropper(QWidget):
         for scr in screens:
             g = scr.geometry()
             grab = scr.grabWindow(0, 0, 0, g.width(), g.height())
-            painter.drawPixmap(QRect(g.x() - vgeo.x(), g.y() - vgeo.y(), g.width(), g.height()), grab)
+            painter.drawPixmap(
+                QRect(g.x() - vgeo.x(), g.y() - vgeo.y(), g.width(), g.height()), grab
+            )
         painter.end()
 
         self._snapshot = pm
@@ -875,7 +895,6 @@ class ScreenEyedropper(QWidget):
         if self._image is None:
             return
 
-        # Отрисовка лупы 9x9 рядом с курсором
         cell = 11
         grid_n = 9
         box_size = cell * grid_n
@@ -902,13 +921,11 @@ class ScreenEyedropper(QWidget):
                 r = QRect(lx + (dx + half) * cell, ly + (dy + half) * cell, cell, cell)
                 painter.fillRect(r, pcol)
 
-        # Центральный пиксель
         center_rect = QRect(lx + half * cell, ly + half * cell, cell, cell)
         painter.setPen(QPen(QColor("#FFFFFF"), 2))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRect(center_rect)
 
-        # Подпись HEX
         info_rect = QRect(lx, ly + box_size + 4, box_size, 22)
         painter.fillRect(QRect(lx, ly + box_size + 6, 18, 18), self._current_color)
         painter.setPen(QColor("#FFFFFF"))

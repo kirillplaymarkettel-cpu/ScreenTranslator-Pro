@@ -1,10 +1,10 @@
 @echo off
 chcp 65001 >nul
 cd /d "%~dp0"
-title Установка зависимостей ScreenTranslator Pro v3.2
+title Установка зависимостей ScreenTranslator Pro v3.3
 
 echo ==============================================================
-echo   Установка компонентов ScreenTranslator Pro v3.2
+echo   Установка компонентов ScreenTranslator Pro v3.3
 echo ==============================================================
 echo.
 
@@ -21,9 +21,9 @@ if errorlevel 1 (
 for /f "tokens=*" %%v in ('python --version') do echo Найден: %%v
 echo.
 
-echo [1/4] Обновление pip и установка ядра (PyQt6, RapidOCR, Онлайн-перевод, PyInstaller)...
+echo [1/4] Обновление pip и установка ядра (PyQt6, RapidOCR, Pillow, Онлайн-перевод, PyInstaller)...
 python -m pip install --upgrade pip
-python -m pip install PyQt6 rapidocr-onnxruntime deep-translator numpy Pillow pyinstaller
+python -m pip install PyQt6 rapidocr-onnxruntime deep-translator numpy Pillow certifi pyinstaller
 if errorlevel 1 (
     echo.
     echo [ОШИБКА] Не удалось установить основные библиотеки. Проверь интернет-соединение.
@@ -53,7 +53,11 @@ if errorlevel 1 (
 )
 
 echo.
-echo [4/4] Проверка доступности Windows OCR в системе...
+echo [4/4] Проверка Windows OCR и Pillow (апскейл OCR + размытие матового стекла)...
+python -c "from PIL import Image, ImageEnhance, ImageFilter; print('[OK] Pillow готов')" 2>nul
+if errorlevel 1 (
+    echo [ОШИБКА] Модуль Pillow не найден! Проверь установку шага 1.
+)
 python -c "from winrt.windows.media.ocr import OcrEngine; langs=[l.language_tag for l in OcrEngine.available_recognizer_languages]; print('[OK] Windows OCR готов. Языки:', ', '.join(langs) if langs else 'нет установленных языков OCR в Windows')" 2>nul
 if errorlevel 1 (
     echo [ИНФО] Windows OCR недоступен, активен запасной движок RapidOCR.

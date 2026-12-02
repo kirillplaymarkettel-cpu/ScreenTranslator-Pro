@@ -8,7 +8,7 @@ currentDir = fso.GetParentFolderName(WScript.ScriptFullName)
 mainScript = fso.BuildPath(currentDir, "main.py")
 
 If Not fso.FileExists(mainScript) Then
-    MsgBox "Не найден файл запуска:" & vbCrLf & mainScript, vbCritical, "ScreenTranslator Pro v3.2"
+    MsgBox "Не найден файл запуска:" & vbCrLf & mainScript, vbCritical, "ScreenTranslator Pro v3.3"
     WScript.Quit 1
 End If
 
@@ -21,7 +21,7 @@ If Err.Number <> 0 Then
     MsgBox "Не удалось запустить pythonw.exe." & vbCrLf & _
            "Убедитесь, что установлен Python 3.10-3.12 (Add Python to PATH) " & _
            "и запущен скрипт «Установить_зависимости.bat»." & vbCrLf & vbCrLf & _
-           "Ошибка: " & Err.Description, vbCritical, "ScreenTranslator Pro v3.2"
+           "Ошибка: " & Err.Description, vbCritical, "ScreenTranslator Pro v3.3"
     Err.Clear
     WScript.Quit 1
 End If

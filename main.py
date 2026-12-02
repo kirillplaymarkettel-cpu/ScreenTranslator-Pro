@@ -8,12 +8,24 @@ from typing import Any, Optional
 
 import numpy as np
 from PyQt6.QtCore import QPoint, QRect, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QCursor, QFont, QGuiApplication, QIcon, QPainter, QPen, QPixmap
+from PyQt6.QtGui import (
+    QAction,
+    QColor,
+    QCursor,
+    QFont,
+    QGuiApplication,
+    QIcon,
+    QImage,
+    QPainter,
+    QPen,
+    QPixmap,
+)
 from PyQt6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDialog,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -68,6 +80,7 @@ from dialogs_extra import (
     BackupDialog,
     DictionaryEditorDialog,
     InteractiveHelpDialog,
+    ProfileExeBindDialog,
     SupportAuthorDialog,
 )
 from ocr_translator import (
@@ -79,6 +92,7 @@ from ocr_translator import (
     capture_virtual_pixmap,
     capture_virtual_rect,
     images_differ,
+    recompute_blocks_chameleon,
 )
 from overlay_system import CopyPopupBar, RegionSelector, RegionSession, TranslationOverlay
 from ui_theme import (
@@ -106,7 +120,7 @@ def wrap_in_scroll(widget: QWidget) -> QScrollArea:
 
 
 # =============================================================================
-# ГЛАВНОЕ ОКНО НАСТРОЕК v3.2 (5 ПРОКРУЧИВАЕМЫХ ВКЛАДОК)
+# ГЛАВНОЕ ОКНО НАСТРОЕК v3.3 (5 ПРОКРУЧИВАЕМЫХ ВКЛАДОК)
 # =============================================================================
 
 class SettingsWindow(QMainWindow):
@@ -146,8 +160,8 @@ class SettingsWindow(QMainWindow):
         self._prev_mods: dict[str, str] = {}
 
         self.setWindowTitle(APP_NAME)
-        self.setMinimumSize(680, 620)
-        self.resize(740, 700)
+        self.setMinimumSize(700, 640)
+        self.resize(770, 720)
 
         self._build_ui()
         self._load_into_ui()
@@ -177,7 +191,15 @@ class SettingsWindow(QMainWindow):
         self.btn_go.setIcon(make_vector_icon("region", "#FFFFFF", 15))
         self.btn_quit.setIcon(make_vector_icon("quit", "#FFFFFF", 15))
 
-        for cnt in (self.cnt_font, self.cnt_bg_op, self.cnt_brd_op, self.cnt_freeze_op):
+        for cnt in (
+            self.cnt_font,
+            self.cnt_compact_font,
+            self.cnt_min_font,
+            self.cnt_bg_op,
+            self.cnt_brd_op,
+            self.cnt_freeze_blur,
+            self.cnt_freeze_op,
+        ):
             cnt.update_icon_theme(is_dark)
         self.cnt_interval.update_icon_theme(is_dark)
         self._refresh_color_buttons()
@@ -201,7 +223,6 @@ class SettingsWindow(QMainWindow):
 
         self.tabs = QTabWidget()
 
-        # Переключатель День / Ночь в правом верхнем углу вкладок
         theme_bar = QWidget()
         tb_lay = QHBoxLayout(theme_bar)
         tb_lay.setContentsMargins(0, 2, 2, 2)
@@ -229,7 +250,6 @@ class SettingsWindow(QMainWindow):
         self.tabs.addTab(wrap_in_scroll(self._build_tab_profiles()), "Профили")
         self.tabs.addTab(wrap_in_scroll(self._build_tab_controls()), "Управление и Трей")
 
-        # Нижняя строка статуса и кнопок
         status_row = QHBoxLayout()
         self.lbl_status = QLabel("Готов к работе")
         self.lbl_status.setStyleSheet("color: #2EA043; font-size: 12px; font-weight: bold;")
@@ -310,15 +330,19 @@ class SettingsWindow(QMainWindow):
         self.chk_camel = QCheckBox(
             "Разделять слитные термины CamelCase (AutoGrid → Auto Grid, ключ в кэше исходный)"
         )
+        self.chk_winocr_enhance = QCheckBox(
+            "Усиленный Windows OCR для мелких тёмных шрифтов (апскейл 2x + автоконтраст, 3ds Max)"
+        )
         gl.addWidget(self.chk_skip_target, 1, 0, 1, 2)
         gl.addWidget(self.chk_camel, 2, 0, 1, 2)
+        gl.addWidget(self.chk_winocr_enhance, 3, 0, 1, 2)
 
-        gl.addWidget(QLabel("Движок OCR:"), 3, 0)
+        gl.addWidget(QLabel("Движок OCR:"), 4, 0)
         self.cmb_ocr = QComboBox()
         self.cmb_ocr.addItem("Авто (Windows OCR для RU/EN/DE + RapidOCR для CJK)", "auto")
         self.cmb_ocr.addItem("Только Windows OCR (встроенный системный)", "winocr")
         self.cmb_ocr.addItem("Только RapidOCR (универсальный ONNX)", "rapidocr")
-        gl.addWidget(self.cmb_ocr, 3, 1)
+        gl.addWidget(self.cmb_ocr, 4, 1)
 
         self.lbl_ocr_info = QLabel(f"Статус OCR: {self.engine.ocr_status_label()}")
         self.lbl_ocr_info.setWordWrap(True)
@@ -327,13 +351,15 @@ class SettingsWindow(QMainWindow):
             if self.engine.winocr_available()
             else "color: #F59E0B; font-size: 11px; font-weight: bold;"
         )
-        gl.addWidget(self.lbl_ocr_info, 4, 0, 1, 2)
+        gl.addWidget(self.lbl_ocr_info, 5, 0, 1, 2)
         t1.addWidget(grp_lang)
 
         grp_mode = QGroupBox("Режим базового движка перевода")
         gm = QVBoxLayout(grp_mode)
-        self.rb_auto = QRadioButton("Автовыбор (сначала Онлайн, при отсутствии сети — Офлайн)")
-        self.rb_online = QRadioButton("Только Онлайн (быстро через Google, без скачивания моделей)")
+        self.rb_auto = QRadioButton(
+            "Автовыбор (Онлайн Google → резерв MyMemory → при отсутствии сети Офлайн Argos)"
+        )
+        self.rb_online = QRadioButton("Только Онлайн (Google + резерв MyMemory, без офлайн-моделей)")
         self.rb_offline = QRadioButton("Только Офлайн (локально без интернета через Argos Translate)")
         self.mode_group = QButtonGroup(self)
         for rb in (self.rb_auto, self.rb_online, self.rb_offline):
@@ -393,7 +419,7 @@ class SettingsWindow(QMainWindow):
         t1.addStretch(1)
         return tab
 
-    # --- Вкладка 2: Вид, Автообновление, Заморозка и Конструктор мини-панели ---
+    # --- Вкладка 2: Вид, Шрифты, Хамелеон, Обводка, Матовое стекло и Конструктор ---
     def _build_tab_view(self) -> QWidget:
         tab = QWidget()
         t2 = QVBoxLayout(tab)
@@ -411,50 +437,84 @@ class SettingsWindow(QMainWindow):
         row_prev.addWidget(self.btn_test_overlay, 1)
         t2.addLayout(row_prev)
 
-        grp_style = QGroupBox("Внешний вид плашек и адаптивный фон «Хамелеон»")
+        grp_style = QGroupBox("Шрифты, внешний вид плашек, «Хамелеон» и обводка")
         gs = QGridLayout(grp_style)
 
-        gs.addWidget(QLabel("Размер шрифта:"), 0, 0)
+        gs.addWidget(QLabel("Обычный шрифт (когда Aa выключен):"), 0, 0)
         self.sld_font = QSlider(Qt.Orientation.Horizontal)
-        self.sld_font.setRange(8, 32)
-        self.cnt_font = IntCounter(8, 32, 12, " pt")
+        self.sld_font.setRange(6, 36)
+        self.cnt_font = IntCounter(6, 36, 12, " pt")
         self.sld_font.valueChanged.connect(self.cnt_font.setValue)
         self.cnt_font.valueChanged.connect(self.sld_font.setValue)
         gs.addWidget(self.sld_font, 0, 1)
         gs.addWidget(self.cnt_font, 0, 2)
 
-        gs.addWidget(QLabel("Прозрачность фона (%):"), 1, 0)
+        gs.addWidget(QLabel("Компактный шрифт (когда Aa включён):"), 1, 0)
+        self.sld_compact_font = QSlider(Qt.Orientation.Horizontal)
+        self.sld_compact_font.setRange(6, 32)
+        self.cnt_compact_font = IntCounter(6, 32, 9, " pt")
+        self.sld_compact_font.valueChanged.connect(self.cnt_compact_font.setValue)
+        self.cnt_compact_font.valueChanged.connect(self.sld_compact_font.setValue)
+        gs.addWidget(self.sld_compact_font, 1, 1)
+        gs.addWidget(self.cnt_compact_font, 1, 2)
+
+        gs.addWidget(QLabel("Минимальный порог шрифта (не ниже):"), 2, 0)
+        self.sld_min_font = QSlider(Qt.Orientation.Horizontal)
+        self.sld_min_font.setRange(6, 24)
+        self.cnt_min_font = IntCounter(6, 24, 8, " pt")
+        self.sld_min_font.valueChanged.connect(self.cnt_min_font.setValue)
+        self.cnt_min_font.valueChanged.connect(self.sld_min_font.setValue)
+        gs.addWidget(self.sld_min_font, 2, 1)
+        gs.addWidget(self.cnt_min_font, 2, 2)
+
+        gs.addWidget(QLabel("Прозрачность фона плашек (%):"), 3, 0)
         self.sld_bg_op = QSlider(Qt.Orientation.Horizontal)
         self.sld_bg_op.setRange(0, 100)
         self.cnt_bg_op = IntCounter(0, 100, 88, "%")
         self.sld_bg_op.valueChanged.connect(self.cnt_bg_op.setValue)
         self.cnt_bg_op.valueChanged.connect(self.sld_bg_op.setValue)
-        gs.addWidget(self.sld_bg_op, 1, 1)
-        gs.addWidget(self.cnt_bg_op, 1, 2)
+        gs.addWidget(self.sld_bg_op, 3, 1)
+        gs.addWidget(self.cnt_bg_op, 3, 2)
 
         self.btn_txt_color = QPushButton("Цвет текста")
         self.btn_txt_color.clicked.connect(lambda: self._pick_color_live("text_color"))
         self.btn_bg_color = QPushButton("Цвет подложки")
         self.btn_bg_color.clicked.connect(lambda: self._pick_color_live("bg_color"))
-        gs.addWidget(self.btn_txt_color, 2, 0)
-        gs.addWidget(self.btn_bg_color, 2, 1, 1, 2)
+        gs.addWidget(self.btn_txt_color, 4, 0)
+        gs.addWidget(self.btn_bg_color, 4, 1, 1, 2)
 
         self.chk_chameleon = QCheckBox(
-            "Адаптивный фон «Хамелеон» (автоподбор цвета фона под кнопку и контрастного текста)"
+            "Адаптивный фон «Хамелеон» (мгновенно подстраивает фон плашки под кнопку)"
         )
+        gs.addWidget(self.chk_chameleon, 5, 0, 1, 3)
+
+        self.chk_block_border = QCheckBox(
+            "Окантовка (обводка) плашек — визуально разделяет соседние кнопки"
+        )
+        gs.addWidget(self.chk_block_border, 6, 0, 1, 3)
+
+        row_brd = QHBoxLayout()
+        self.chk_block_border_auto = QCheckBox("Авто-контраст цвета обводки")
+        self.btn_block_border_color = QPushButton("Цвет обводки")
+        self.btn_block_border_color.clicked.connect(
+            lambda: self._pick_color_live("block_border_color")
+        )
+        row_brd.addWidget(self.chk_block_border_auto)
+        row_brd.addWidget(self.btn_block_border_color, 1)
+        gs.addLayout(row_brd, 7, 0, 1, 3)
+
         self.chk_compact_default = QCheckBox(
             "Компактный режим (Aa) по умолчанию для новых областей (удобно для 3ds Max)"
         )
-        gs.addWidget(self.chk_chameleon, 3, 0, 1, 3)
-        gs.addWidget(self.chk_compact_default, 4, 0, 1, 3)
+        gs.addWidget(self.chk_compact_default, 8, 0, 1, 3)
 
-        gs.addWidget(QLabel("Позиция кнопки «Копировать (N)»:"), 5, 0)
+        gs.addWidget(QLabel("Позиция кнопки «Копировать (N)»:"), 9, 0)
         self.cmb_copy_pos = QComboBox()
         self.cmb_copy_pos.addItem("Справа на мини-панели (вне текста)", "bar_right")
         self.cmb_copy_pos.addItem("Отдельной полоской над рамкой", "above_frame")
         self.cmb_copy_pos.addItem("Отдельной полоской под рамкой", "below_frame")
         self.cmb_copy_pos.addItem("Возле первого выделенного слова", "near_word")
-        gs.addWidget(self.cmb_copy_pos, 5, 1, 1, 2)
+        gs.addWidget(self.cmb_copy_pos, 9, 1, 1, 2)
         t2.addWidget(grp_style)
 
         grp_auto = QGroupBox("Автообновление (видео / субтитры от 0.15с) и скрытая мини-панель")
@@ -479,7 +539,6 @@ class SettingsWindow(QMainWindow):
         ga.addWidget(self.chk_show_bar, 2, 0, 1, 3)
         ga.addWidget(self.chk_show_prog, 3, 0, 1, 3)
 
-        # Временный показ скрытой панели (2 независимые галочки)
         self.chk_hidden_key = QCheckBox("Если панель скрыта: показывать при удержании клавиши:")
         self.cmb_hidden_key = QComboBox()
         self.cmb_hidden_key.addItem("Alt", "alt")
@@ -505,8 +564,8 @@ class SettingsWindow(QMainWindow):
         ga.addWidget(self.btn_brd_color, 7, 0, 1, 3)
         t2.addWidget(grp_auto)
 
-        # Заморозка, Стоп-кадр, Скриншоты и Копирование области
-        grp_frz = QGroupBox("Заморозка (стикер), Стоп-кадр, Скриншоты и Копирование")
+        # Заморозка, Управляемое матовое стекло, Стоп-кадр, Скриншоты и Копирование (без эмодзи!)
+        grp_frz = QGroupBox("Заморозка (стикер), Матовое стекло, Стоп-кадр, Скриншоты и Копирование")
         gf = QGridLayout(grp_frz)
 
         self.chk_stop_frame = QCheckBox(
@@ -514,41 +573,61 @@ class SettingsWindow(QMainWindow):
         )
         gf.addWidget(self.chk_stop_frame, 0, 0, 1, 3)
 
-        gf.addWidget(QLabel("Стиль фона заморозки (❄):"), 1, 0)
+        gf.addWidget(QLabel("Стиль фона заморозки:"), 1, 0)
         self.cmb_freeze_style = QComboBox()
         self.cmb_freeze_style.addItem("1. Прозрачный (только плашки)", "transparent")
         self.cmb_freeze_style.addItem("2. Однотонный цвет", "solid")
-        self.cmb_freeze_style.addItem("3. Матовое стекло (Acrylic)", "acrylic")
+        self.cmb_freeze_style.addItem("3. Матовое стекло (настраиваемое размытие)", "acrylic")
         self.cmb_freeze_style.addItem("4. Снимок с картинкой", "snapshot")
         gf.addWidget(self.cmb_freeze_style, 1, 1, 1, 2)
 
-        self.btn_freeze_color = QPushButton("Цвет фона заморозки")
-        self.btn_freeze_color.clicked.connect(lambda: self._pick_color_live("freeze_solid_color"))
-        self.cnt_freeze_op = IntCounter(10, 100, 92, "%")
-        gf.addWidget(self.btn_freeze_color, 2, 0, 1, 2)
-        gf.addWidget(self.cnt_freeze_op, 2, 2)
+        gf.addWidget(QLabel("Сила размытия стекла (px):"), 2, 0)
+        self.sld_freeze_blur = QSlider(Qt.Orientation.Horizontal)
+        self.sld_freeze_blur.setRange(0, 25)
+        self.cnt_freeze_blur = IntCounter(0, 25, 6, " px")
+        self.sld_freeze_blur.valueChanged.connect(self.cnt_freeze_blur.setValue)
+        self.cnt_freeze_blur.valueChanged.connect(self.sld_freeze_blur.setValue)
+        gf.addWidget(self.sld_freeze_blur, 2, 1)
+        gf.addWidget(self.cnt_freeze_blur, 2, 2)
 
+        gf.addWidget(QLabel("Прозрачность тона заморозки (%):"), 3, 0)
+        self.sld_freeze_op = QSlider(Qt.Orientation.Horizontal)
+        self.sld_freeze_op.setRange(0, 100)
+        self.cnt_freeze_op = IntCounter(0, 100, 55, "%")
+        self.sld_freeze_op.valueChanged.connect(self.cnt_freeze_op.setValue)
+        self.cnt_freeze_op.valueChanged.connect(self.sld_freeze_op.setValue)
+        gf.addWidget(self.sld_freeze_op, 3, 1)
+        gf.addWidget(self.cnt_freeze_op, 3, 2)
+
+        self.btn_freeze_color = QPushButton("Цвет тона заморозки")
+        self.btn_freeze_color.clicked.connect(lambda: self._pick_color_live("freeze_solid_color"))
+        gf.addWidget(self.btn_freeze_color, 4, 0, 1, 3)
+
+        self.chk_freeze_hide_bg = QCheckBox(
+            "Скрывать отдельные плашки под словами на однотонном / матовом фоне стикера"
+        )
         self.chk_freeze_ct = QCheckBox(
             "Замороженная заметка пропускает клики насквозь (если выкл — тащится за любую точку)"
         )
-        gf.addWidget(self.chk_freeze_ct, 3, 0, 1, 3)
+        gf.addWidget(self.chk_freeze_hide_bg, 5, 0, 1, 3)
+        gf.addWidget(self.chk_freeze_ct, 6, 0, 1, 3)
 
-        gf.addWidget(QLabel("Режим скриншота (📷):"), 4, 0)
+        gf.addWidget(QLabel("Режим скриншота области:"), 7, 0)
         self.cmb_shot_mode = QComboBox()
         self.cmb_shot_mode.addItem("В буфер обмена + сохранить PNG в Screenshots", "both")
         self.cmb_shot_mode.addItem("Только в буфер обмена", "clipboard")
         self.cmb_shot_mode.addItem("Только сохранить PNG в папку Screenshots", "file")
-        gf.addWidget(self.cmb_shot_mode, 4, 1, 1, 2)
+        gf.addWidget(self.cmb_shot_mode, 7, 1, 1, 2)
 
-        gf.addWidget(QLabel("Кнопка «Копировать всё» (📋):"), 5, 0)
+        gf.addWidget(QLabel("Кнопка «Копировать всё»:"), 8, 0)
         self.cmb_copy_all_mode = QComboBox()
         self.cmb_copy_all_mode.addItem("Только перевод (по умолчанию)", "translated")
         self.cmb_copy_all_mode.addItem("Только оригинал", "original")
         self.cmb_copy_all_mode.addItem("Оригинал + перевод", "both")
-        gf.addWidget(self.cmb_copy_all_mode, 5, 1, 1, 2)
+        gf.addWidget(self.cmb_copy_all_mode, 8, 1, 1, 2)
         t2.addWidget(grp_frz)
 
-        # Конструктор мини-панели (1/2 ряда + скрытые/активные + маркер переноса)
+        # Конструктор мини-панели (увеличенная высота списков)
         grp_bar = QGroupBox("Конструктор мини-панели (1 / 2 ряда и порядок кнопок)")
         gb = QVBoxLayout(grp_bar)
 
@@ -568,7 +647,7 @@ class SettingsWindow(QMainWindow):
         col_hid = QVBoxLayout()
         col_hid.addWidget(QLabel("Скрытые кнопки:"))
         self.lst_bar_hidden = QListWidget()
-        self.lst_bar_hidden.setMinimumHeight(150)
+        self.lst_bar_hidden.setMinimumHeight(210)
         col_hid.addWidget(self.lst_bar_hidden)
 
         col_mid = QVBoxLayout()
@@ -598,7 +677,7 @@ class SettingsWindow(QMainWindow):
         col_act = QVBoxLayout()
         col_act.addWidget(QLabel("Активные кнопки (слева направо):"))
         self.lst_bar_active = QListWidget()
-        self.lst_bar_active.setMinimumHeight(150)
+        self.lst_bar_active.setMinimumHeight(210)
         col_act.addWidget(self.lst_bar_active)
 
         lists_row.addLayout(col_hid, 1)
@@ -627,10 +706,10 @@ class SettingsWindow(QMainWindow):
 
         banner = QLabel(
             "<b>Информация для новичков:</b> программа <b>полностью бесплатна</b>, "
-            "использовать ИИ-перевод не обязательно — классический Онлайн (Google) и Офлайн (Argos) "
-            "работают сразу. Если нужен максимально точный контекстный перевод, можно добавить "
-            "бесплатные ключи <b>Google Gemini</b>, <b>Groq</b> (без карты), <b>OpenRouter (:free)</b> "
-            "или локальную <b>Ollama / LM Studio</b>."
+            "использовать ИИ-перевод не обязательно — классический Онлайн (Google / MyMemory) "
+            "и Офлайн (Argos) работают сразу. Если нужен максимально точный контекстный перевод, "
+            "можно добавить бесплатные ключи <b>Google Gemini</b>, <b>Groq</b> (без карты), "
+            "<b>OpenRouter (:free)</b> или локальную <b>Ollama / LM Studio</b>."
         )
         banner.setWordWrap(True)
         banner.setStyleSheet(
@@ -648,7 +727,9 @@ class SettingsWindow(QMainWindow):
 
         gm.addWidget(QLabel("Контекст перевода:"), 1, 0)
         self.ed_ai_context = QLineEdit()
-        self.ed_ai_context.setPlaceholderText("Например: Интерфейс 3D-графики (3ds Max), Субтитры фильма")
+        self.ed_ai_context.setPlaceholderText(
+            "Например: Интерфейс 3D-графики (3ds Max), Субтитры фильма"
+        )
         gm.addWidget(self.ed_ai_context, 1, 1)
         t3.addWidget(grp_main)
 
@@ -660,7 +741,7 @@ class SettingsWindow(QMainWindow):
         self.tbl_ai.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.tbl_ai.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.tbl_ai.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.tbl_ai.setMinimumHeight(180)
+        self.tbl_ai.setMinimumHeight(190)
         self.tbl_ai.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.tbl_ai.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.tbl_ai.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
@@ -737,7 +818,7 @@ class SettingsWindow(QMainWindow):
         self.tbl_profiles.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.tbl_profiles.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.tbl_profiles.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.tbl_profiles.setMinimumHeight(200)
+        self.tbl_profiles.setMinimumHeight(210)
         self.tbl_profiles.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.tbl_profiles.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.tbl_profiles.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
@@ -766,7 +847,7 @@ class SettingsWindow(QMainWindow):
         btn_ren = QPushButton("Переименовать")
         btn_ren.clicked.connect(self._profile_rename_selected)
 
-        btn_exe = QPushButton("Привязать / сменить .exe")
+        btn_exe = QPushButton("Привязать / сменить .exe...")
         btn_exe.clicked.connect(self._profile_bind_exe_selected)
 
         btn_del = QPushButton("Удалить профиль")
@@ -838,11 +919,16 @@ class SettingsWindow(QMainWindow):
 
         grp_hk = QGroupBox("Горячие клавиши (все 14 настраиваются, работают в любой раскладке RU/EN/DE)")
         gh = QGridLayout(grp_hk)
+        gh.setColumnStretch(0, 2)
+        gh.setColumnStretch(1, 1)
+        gh.setColumnStretch(2, 2)
+        gh.setColumnStretch(3, 1)
         half = (len(HOTKEY_FIELDS) + 1) // 2
         for idx, (key, title) in enumerate(HOTKEY_FIELDS):
             col_off = 0 if idx < half else 2
             row_i = idx if idx < half else idx - half
             ed = HotkeyEdit()
+            ed.setMinimumWidth(132)
             ed.hotkey_changed.connect(lambda seq, k=key: self._on_hotkey_edited(k, seq))
             self._hk_edits[key] = ed
             gh.addWidget(QLabel(title + ":"), row_i, col_off)
@@ -883,14 +969,19 @@ class SettingsWindow(QMainWindow):
             self.cmb_tgt.currentIndexChanged,
             self.chk_skip_target.toggled,
             self.chk_camel.toggled,
+            self.chk_winocr_enhance.toggled,
             self.cmb_ocr.currentIndexChanged,
             self.rb_auto.toggled,
             self.rb_online.toggled,
             self.rb_offline.toggled,
             self.chk_hl_custom.toggled,
             self.cnt_font.valueChanged,
+            self.cnt_compact_font.valueChanged,
+            self.cnt_min_font.valueChanged,
             self.cnt_bg_op.valueChanged,
             self.chk_chameleon.toggled,
+            self.chk_block_border.toggled,
+            self.chk_block_border_auto.toggled,
             self.chk_compact_default.toggled,
             self.cmb_copy_pos.currentIndexChanged,
             self.chk_autorefresh.toggled,
@@ -903,7 +994,9 @@ class SettingsWindow(QMainWindow):
             self.cnt_brd_op.valueChanged,
             self.chk_stop_frame.toggled,
             self.cmb_freeze_style.currentIndexChanged,
+            self.cnt_freeze_blur.valueChanged,
             self.cnt_freeze_op.valueChanged,
+            self.chk_freeze_hide_bg.toggled,
             self.chk_freeze_ct.toggled,
             self.cmb_shot_mode.currentIndexChanged,
             self.cmb_copy_all_mode.currentIndexChanged,
@@ -922,14 +1015,20 @@ class SettingsWindow(QMainWindow):
 
     def _block_all(self, flag: bool) -> None:
         widgets = (
-            self.cmb_src, self.cmb_tgt, self.chk_skip_target, self.chk_camel, self.cmb_ocr,
+            self.cmb_src, self.cmb_tgt, self.chk_skip_target, self.chk_camel,
+            self.chk_winocr_enhance, self.cmb_ocr,
             self.rb_auto, self.rb_online, self.rb_offline, self.chk_hl_custom,
-            self.cnt_font, self.sld_font, self.cnt_bg_op, self.sld_bg_op,
-            self.chk_chameleon, self.chk_compact_default, self.cmb_copy_pos,
+            self.cnt_font, self.sld_font, self.cnt_compact_font, self.sld_compact_font,
+            self.cnt_min_font, self.sld_min_font, self.cnt_bg_op, self.sld_bg_op,
+            self.chk_chameleon, self.chk_block_border, self.chk_block_border_auto,
+            self.chk_compact_default, self.cmb_copy_pos,
             self.chk_autorefresh, self.cnt_interval, self.sld_interval,
             self.chk_show_bar, self.chk_show_prog, self.chk_hidden_key,
             self.cmb_hidden_key, self.chk_hidden_hover, self.cnt_brd_op, self.sld_brd_op,
-            self.chk_stop_frame, self.cmb_freeze_style, self.cnt_freeze_op, self.chk_freeze_ct,
+            self.chk_stop_frame, self.cmb_freeze_style,
+            self.cnt_freeze_blur, self.sld_freeze_blur,
+            self.cnt_freeze_op, self.sld_freeze_op,
+            self.chk_freeze_hide_bg, self.chk_freeze_ct,
             self.cmb_shot_mode, self.cmb_copy_all_mode, self.rb_1row, self.rb_2row,
             self.chk_ai_enabled, self.ed_ai_context, self.chk_auto_profile,
             self.cmb_mod_brush, self.cmb_mod_area, self.cmb_mod_line, self.cmb_area_shape,
@@ -957,6 +1056,7 @@ class SettingsWindow(QMainWindow):
         self._set_combo(self.cmb_tgt, self.cfg["target_lang"])
         self.chk_skip_target.setChecked(bool(self.cfg["skip_target_lang"]))
         self.chk_camel.setChecked(bool(self.cfg["split_camel_case"]))
+        self.chk_winocr_enhance.setChecked(bool(self.cfg.get("winocr_enhance", True)))
         self._set_combo(self.cmb_ocr, self.cfg["ocr_mode"])
 
         mode = self.cfg["engine_mode"]
@@ -967,9 +1067,16 @@ class SettingsWindow(QMainWindow):
 
         self.cnt_font.setValue(int(self.cfg["font_size"]))
         self.sld_font.setValue(int(self.cfg["font_size"]))
+        self.cnt_compact_font.setValue(int(self.cfg.get("compact_font_size", 9)))
+        self.sld_compact_font.setValue(int(self.cfg.get("compact_font_size", 9)))
+        self.cnt_min_font.setValue(int(self.cfg.get("min_font_size", 8)))
+        self.sld_min_font.setValue(int(self.cfg.get("min_font_size", 8)))
         self.cnt_bg_op.setValue(int(self.cfg["bg_opacity"]))
         self.sld_bg_op.setValue(int(self.cfg["bg_opacity"]))
+
         self.chk_chameleon.setChecked(bool(self.cfg["chameleon_bg"]))
+        self.chk_block_border.setChecked(bool(self.cfg.get("block_border_enabled", False)))
+        self.chk_block_border_auto.setChecked(bool(self.cfg.get("block_border_auto", True)))
         self.chk_compact_default.setChecked(bool(self.cfg["compact_by_default"]))
         self._set_combo(self.cmb_copy_pos, self.cfg["copy_button_pos"])
 
@@ -987,7 +1094,13 @@ class SettingsWindow(QMainWindow):
 
         self.chk_stop_frame.setChecked(bool(self.cfg["freeze_frame_select"]))
         self._set_combo(self.cmb_freeze_style, self.cfg["freeze_bg_style"])
-        self.cnt_freeze_op.setValue(int(self.cfg["freeze_solid_opacity"]))
+        blur_r = int(self.cfg.get("freeze_blur_radius", 6))
+        self.cnt_freeze_blur.setValue(blur_r)
+        self.sld_freeze_blur.setValue(blur_r)
+        frz_op = int(self.cfg.get("freeze_solid_opacity", 55))
+        self.cnt_freeze_op.setValue(frz_op)
+        self.sld_freeze_op.setValue(frz_op)
+        self.chk_freeze_hide_bg.setChecked(bool(self.cfg.get("freeze_hide_word_bg", True)))
         self.chk_freeze_ct.setChecked(bool(self.cfg["freeze_click_through"]))
         self._set_combo(self.cmb_shot_mode, self.cfg["screenshot_mode"])
         self._set_combo(self.cmb_copy_all_mode, self.cfg["copy_all_mode"])
@@ -1017,6 +1130,7 @@ class SettingsWindow(QMainWindow):
 
         for key, ed in self._hk_edits.items():
             ed.setText(str(self.cfg.get(key, "")))
+            ed.setCursorPosition(0)
 
         self._refresh_color_buttons()
         self._block_all(False)
@@ -1041,6 +1155,7 @@ class SettingsWindow(QMainWindow):
         self.cfg["target_lang"] = self.cmb_tgt.currentData()
         self.cfg["skip_target_lang"] = self.chk_skip_target.isChecked()
         self.cfg["split_camel_case"] = self.chk_camel.isChecked()
+        self.cfg["winocr_enhance"] = self.chk_winocr_enhance.isChecked()
         self.cfg["ocr_mode"] = self.cmb_ocr.currentData()
 
         if self.rb_online.isChecked():
@@ -1051,9 +1166,32 @@ class SettingsWindow(QMainWindow):
             self.cfg["engine_mode"] = "auto"
 
         self.cfg["highlight_custom_dict"] = self.chk_hl_custom.isChecked()
-        self.cfg["font_size"] = self.cnt_font.value()
+
+        min_f = self.cnt_min_font.value()
+        norm_f = max(min_f, self.cnt_font.value())
+        comp_f = max(min_f, self.cnt_compact_font.value())
+        if norm_f != self.cnt_font.value():
+            self.cnt_font.blockSignals(True)
+            self.sld_font.blockSignals(True)
+            self.cnt_font.setValue(norm_f)
+            self.sld_font.setValue(norm_f)
+            self.cnt_font.blockSignals(False)
+            self.sld_font.blockSignals(False)
+        if comp_f != self.cnt_compact_font.value():
+            self.cnt_compact_font.blockSignals(True)
+            self.sld_compact_font.blockSignals(True)
+            self.cnt_compact_font.setValue(comp_f)
+            self.sld_compact_font.setValue(comp_f)
+            self.cnt_compact_font.blockSignals(False)
+            self.sld_compact_font.blockSignals(False)
+
+        self.cfg["min_font_size"] = min_f
+        self.cfg["font_size"] = norm_f
+        self.cfg["compact_font_size"] = comp_f
         self.cfg["bg_opacity"] = self.cnt_bg_op.value()
         self.cfg["chameleon_bg"] = self.chk_chameleon.isChecked()
+        self.cfg["block_border_enabled"] = self.chk_block_border.isChecked()
+        self.cfg["block_border_auto"] = self.chk_block_border_auto.isChecked()
         self.cfg["compact_by_default"] = self.chk_compact_default.isChecked()
         self.cfg["copy_button_pos"] = self.cmb_copy_pos.currentData()
 
@@ -1068,7 +1206,9 @@ class SettingsWindow(QMainWindow):
 
         self.cfg["freeze_frame_select"] = self.chk_stop_frame.isChecked()
         self.cfg["freeze_bg_style"] = self.cmb_freeze_style.currentData()
+        self.cfg["freeze_blur_radius"] = self.cnt_freeze_blur.value()
         self.cfg["freeze_solid_opacity"] = self.cnt_freeze_op.value()
+        self.cfg["freeze_hide_word_bg"] = self.chk_freeze_hide_bg.isChecked()
         self.cfg["freeze_click_through"] = self.chk_freeze_ct.isChecked()
         self.cfg["screenshot_mode"] = self.cmb_shot_mode.currentData()
         self.cfg["copy_all_mode"] = self.cmb_copy_all_mode.currentData()
@@ -1125,6 +1265,7 @@ class SettingsWindow(QMainWindow):
             for other_key, ed in self._hk_edits.items():
                 if other_key != changed_key and ed.text().strip().upper() == new_seq.upper():
                     ed.setText(old_val)
+                    ed.setCursorPosition(0)
                     self.cfg[other_key] = old_val
                     break
         self.cfg[changed_key] = new_seq
@@ -1159,18 +1300,28 @@ class SettingsWindow(QMainWindow):
     def _refresh_color_buttons(self) -> None:
         self._set_btn_color_preview(self.btn_txt_color, self.cfg["text_color"], "Цвет текста")
         self._set_btn_color_preview(self.btn_bg_color, self.cfg["bg_color"], "Цвет подложки")
+        self._set_btn_color_preview(
+            self.btn_block_border_color,
+            self.cfg.get("block_border_color", "#7A869A"),
+            "Цвет обводки",
+        )
         self._set_btn_color_preview(self.btn_brd_color, self.cfg["border_color"], "Цвет рамки")
         self._set_btn_color_preview(
-            self.btn_freeze_color, self.cfg["freeze_solid_color"], "Цвет фона заморозки"
+            self.btn_freeze_color, self.cfg["freeze_solid_color"], "Цвет тона заморозки"
         )
 
     def _pick_color_live(self, key: str) -> None:
         orig_hex = str(self.cfg[key])
         is_dark = self.cfg.get("theme", "dark") != "light"
-        dlg = LiveColorPickerDialog(orig_hex, "Выбор цвета (с пипеткой)", is_dark=is_dark, parent=self)
+        dlg = LiveColorPickerDialog(
+            orig_hex, "Выбор цвета (с пипеткой)", is_dark=is_dark, parent=self
+        )
 
         def _on_live(new_hex: str) -> None:
             self.cfg[key] = new_hex
+            if key == "block_border_color" and self.chk_block_border_auto.isChecked():
+                self.chk_block_border_auto.setChecked(False)
+                self.cfg["block_border_auto"] = False
             self._refresh_color_buttons()
             self.config_changed.emit(copy.deepcopy(self.cfg))
 
@@ -1203,7 +1354,7 @@ class SettingsWindow(QMainWindow):
                 it.setForeground(QColor("#38BDF8"))
             self.lst_bar_active.addItem(it)
 
-        for bid in DEFAULT_TOOLBAR_LAYOUT:
+        for bid in TOOLBAR_BUTTONS_META.keys():
             if bid not in active_ids:
                 it = QListWidgetItem(self._toolbar_item_title(bid))
                 it.setData(Qt.ItemDataRole.UserRole, bid)
@@ -1263,8 +1414,8 @@ class SettingsWindow(QMainWindow):
 
     def _bar_reset_default(self) -> None:
         self.cfg["toolbar_layout"] = list(DEFAULT_TOOLBAR_LAYOUT)
-        self.cfg["toolbar_rows"] = 1
-        self.rb_1row.setChecked(True)
+        self.cfg["toolbar_rows"] = 2
+        self.rb_2row.setChecked(True)
         self._load_toolbar_constructor()
         self._save_toolbar_constructor()
 
@@ -1291,12 +1442,15 @@ class SettingsWindow(QMainWindow):
             self.tbl_ai.setItem(r_i, 4, st_it)
 
     def _ai_add_key(self) -> None:
-        dlg = AIKeyEditDialog(None, is_dark=(self.cfg.get("theme", "dark") != "light"), parent=self)
+        dlg = AIKeyEditDialog(
+            None, is_dark=(self.cfg.get("theme", "dark") != "light"), parent=self
+        )
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.cfg.setdefault("ai_keys", []).append(dlg.get_key_data())
             save_config(self.cfg)
             self.refresh_ai_table()
             self.config_changed.emit(copy.deepcopy(self.cfg))
+            self.set_status("ИИ-ключ добавлен в каскад")
 
     def _ai_edit_key(self) -> None:
         row = self.tbl_ai.currentRow()
@@ -1383,7 +1537,7 @@ class SettingsWindow(QMainWindow):
         webbrowser.open(preset["key_url"])
         QMessageBox.information(self, f"{preset['name']} — Инструкция", preset["guide"])
 
-    # --- Профили ---
+    # --- Профили (с выбором .exe из выпадающего списка открытых окон) ---
 
     def refresh_profiles_list(self) -> None:
         profs = self.profiles.list_profiles()
@@ -1424,14 +1578,14 @@ class SettingsWindow(QMainWindow):
             return
         p = self.profiles.get_profile(name)
         cur = p.get("exe_name", "") if p else ""
-        exe, ok = QInputDialog.getText(
-            self,
-            "Привязка профиля к .exe",
-            "Имя процесса программы (например, 3dsmax.exe). Пусто — отвязать:",
-            text=cur,
+        dlg = ProfileExeBindDialog(
+            name,
+            current_exe=cur,
+            is_dark=(self.cfg.get("theme", "dark") != "light"),
+            parent=self,
         )
-        if ok:
-            self.profiles.set_profile_exe(name, exe.strip())
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.profiles.set_profile_exe(name, dlg.selected_exe())
             self.refresh_profiles_list()
 
     def _profile_delete_selected(self) -> None:
@@ -1439,7 +1593,9 @@ class SettingsWindow(QMainWindow):
         if not name:
             return
         res = QMessageBox.question(
-            self, APP_NAME, f"Удалить профиль «{name}»?",
+            self,
+            APP_NAME,
+            f"Удалить профиль «{name}»?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if res == QMessageBox.StandardButton.Yes:
@@ -1531,11 +1687,10 @@ class SettingsWindow(QMainWindow):
 
 
 # =============================================================================
-# ГЛАВНЫЙ КОНТРОЛЛЕР ПРИЛОЖЕНИЯ v3.2
+# ГЛАВНЫЙ КОНТРОЛЛЕР ПРИЛОЖЕНИЯ v3.3
 # =============================================================================
 
 class ScreenTranslatorApp:
-    # 14 глобальных хоткеев
     HK_MAP: list[tuple[int, str]] = [
         (101, "hotkey_region"),
         (102, "hotkey_add_region"),
@@ -1610,18 +1765,15 @@ class ScreenTranslatorApp:
         self.settings.profile_update_coords_requested.connect(self.update_profile_coords)
         self.settings.request_quit.connect(self.quit_app)
 
-        # Трей (инверсия ЛКМ/ПКМ без setContextMenu)
         self.tray = QSystemTrayIcon(self._make_tray_icon(), self.app)
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
         self._update_tray_tooltip()
 
-        # Глобальные хоткеи
         self._hk_filter = NativeHotkeyFilter(self._on_hotkey)
         self.app.installNativeEventFilter(self._hk_filter)
         self._register_all_hotkeys()
 
-        # Таймер ввода (35 мс)
         self._prev_buttons: dict[int, bool] = {}
         self._prev_keys: dict[int, bool] = {}
         self._overlay_shown_at = 0.0
@@ -1630,7 +1782,6 @@ class ScreenTranslatorApp:
         self.input_timer.timeout.connect(self._poll_input)
         self.input_timer.start()
 
-        # Таймер автообновления, анимации, привязки окон и авто-профилей (40 мс)
         self.tick_timer = QTimer()
         self.tick_timer.setInterval(40)
         self.tick_timer.timeout.connect(self._on_tick)
@@ -1670,12 +1821,11 @@ class ScreenTranslatorApp:
         return bar_rect, QRect(sess.rect)
 
     def _active_target_session(self) -> Optional[RegionSession]:
-        """Возвращает область под курсором или последнюю созданную область."""
         if not self.sessions:
             return None
         pt = QCursor.pos()
         for sess in reversed(list(self.sessions.values())):
-            if sess.rect.adjusted(-10, -40, 10, 10).contains(pt):
+            if sess.rect.adjusted(-10, -56, 10, 10).contains(pt):
                 return sess
         return list(self.sessions.values())[-1]
 
@@ -1731,7 +1881,7 @@ class ScreenTranslatorApp:
         elif hotkey_id == 114:
             self.open_interactive_help()
 
-    # ---------------- Трей и расширенное меню ----------------
+    # ---------------- Трей и расширенное меню (единые иконки у всех пунктов) ----------------
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
@@ -1802,7 +1952,9 @@ class ScreenTranslatorApp:
         act_scr.triggered.connect(self.translate_fullscreen)
         menu.addAction(act_scr)
 
-        act_last = QAction(make_vector_icon("refresh", ic_col, 15), "Повторить последнюю область", menu)
+        act_last = QAction(
+            make_vector_icon("refresh", ic_col, 15), "Повторить последнюю область", menu
+        )
         act_last.setEnabled(self.last_region_rect is not None)
         act_last.triggered.connect(
             lambda: self._create_or_replace_region(self.last_region_rect, add_mode=False)
@@ -1812,7 +1964,6 @@ class ScreenTranslatorApp:
         menu.addAction(act_last)
         menu.addSeparator()
 
-        # Подменю Профили раскладок ▸
         sub_prof = menu.addMenu(make_vector_icon("profile", ic_col, 15), "Профили раскладок")
         act_save_p = QAction("Сохранить текущие области...", sub_prof)
         act_save_p.setEnabled(bool(self.sessions))
@@ -1835,8 +1986,7 @@ class ScreenTranslatorApp:
             empty_p.setEnabled(False)
             sub_prof.addAction(empty_p)
 
-        # Подменю Режим перевода ▸
-        sub_mode = menu.addMenu("Режим перевода и ИИ")
+        sub_mode = menu.addMenu(make_vector_icon("globe", ic_col, 15), "Режим перевода и ИИ")
         act_ai = QAction(f"ИИ-перевод ({self.cfg['hotkey_ai_toggle']})", sub_mode)
         act_ai.setCheckable(True)
         act_ai.setChecked(bool(self.cfg["ai_enabled"]))
@@ -1861,7 +2011,11 @@ class ScreenTranslatorApp:
             am.triggered.connect(lambda _c, mc=m_code: self._quick_set_cfg("engine_mode", mc))
             sub_mode.addAction(am)
 
-        act_auto = QAction(f"Автообновление ({self.cfg['hotkey_autorefresh']})", menu)
+        act_auto = QAction(
+            make_vector_icon("timer", ic_col, 15),
+            f"Автообновление ({self.cfg['hotkey_autorefresh']})",
+            menu,
+        )
         act_auto.setCheckable(True)
         act_auto.setChecked(bool(self.cfg["auto_refresh"]))
         act_auto.triggered.connect(self.toggle_global_autorefresh)
@@ -1880,7 +2034,9 @@ class ScreenTranslatorApp:
         menu.addAction(act_dict)
 
         menu.addSeparator()
-        act_clear = QAction(make_vector_icon("close", ic_col, 15), "Закрыть все области (Esc)", menu)
+        act_clear = QAction(
+            make_vector_icon("close", ic_col, 15), "Закрыть все области (Esc)", menu
+        )
         act_clear.triggered.connect(self.dismiss_all)
         menu.addAction(act_clear)
 
@@ -1899,7 +2055,7 @@ class ScreenTranslatorApp:
         menu = QMenu()
         menu.setStyleSheet(get_menu_qss(True))
 
-        # 1. Заморозка + 4 фона + сквозные клики
+        # 1. Заморозка + 4 фона + скрытие плашек + сквозные клики
         m_frz = menu.addMenu(make_vector_icon("freeze", "#FFFFFF", 14), "Заморозка / Стикер")
         a_frz = QAction("Заморозить / Разморозить эту область", m_frz)
         a_frz.setCheckable(True)
@@ -1910,7 +2066,7 @@ class ScreenTranslatorApp:
         for code, title in (
             ("transparent", "Фон 1: Прозрачный"),
             ("solid", "Фон 2: Однотонный цвет"),
-            ("acrylic", "Фон 3: Матовое стекло (Acrylic)"),
+            ("acrylic", "Фон 3: Матовое стекло (настраиваемое размытие)"),
             ("snapshot", "Фон 4: Снимок с картинкой"),
         ):
             af = QAction(title, m_frz)
@@ -1919,6 +2075,12 @@ class ScreenTranslatorApp:
             af.triggered.connect(lambda _c, st=code: self._on_session_freeze_style(rid, st))
             m_frz.addAction(af)
         m_frz.addSeparator()
+        a_fhide = QAction("Скрывать плашки под словами на однотонном / матовом фоне", m_frz)
+        a_fhide.setCheckable(True)
+        a_fhide.setChecked(bool(self.cfg.get("freeze_hide_word_bg", True)))
+        a_fhide.triggered.connect(lambda ch: self._quick_set_cfg("freeze_hide_word_bg", ch))
+        m_frz.addAction(a_fhide)
+
         a_fct = QAction("Пропускать клики насквозь в заморозке", m_frz)
         a_fct.setCheckable(True)
         a_fct.setChecked(bool(self.cfg["freeze_click_through"]))
@@ -1959,7 +2121,7 @@ class ScreenTranslatorApp:
             acp.triggered.connect(lambda _c, cc=code: self._quick_set_cfg("copy_all_mode", cc))
             m_cp.addAction(acp)
 
-        # 4. Внешний вид + Aa + Хамелеон + 1/2 ряда + позиция кнопки копирования
+        # 4. Внешний вид + Aa + Хамелеон + Обводка + 1/2 ряда + позиция кнопки копирования
         m_view = menu.addMenu(make_vector_icon("compact", "#FFFFFF", 14), "Внешний вид и панель")
         a_aa = QAction("Компактный шрифт (Aa) для этой области", m_view)
         a_aa.setCheckable(True)
@@ -1967,11 +2129,17 @@ class ScreenTranslatorApp:
         a_aa.triggered.connect(lambda ch: self._on_session_compact_toggled(rid, ch))
         m_view.addAction(a_aa)
 
-        a_cham = QAction("Адаптивный фон «Хамелеон»", m_view)
+        a_cham = QAction("Адаптивный фон «Хамелеон» (мгновенно)", m_view)
         a_cham.setCheckable(True)
         a_cham.setChecked(bool(self.cfg["chameleon_bg"]))
-        a_cham.triggered.connect(lambda ch: self._toggle_chameleon(ch))
+        a_cham.triggered.connect(lambda ch: self._quick_set_cfg("chameleon_bg", ch))
         m_view.addAction(a_cham)
+
+        a_bbrd = QAction("Окантовка (обводка) плашек", m_view)
+        a_bbrd.setCheckable(True)
+        a_bbrd.setChecked(bool(self.cfg.get("block_border_enabled", False)))
+        a_bbrd.triggered.connect(lambda ch: self._quick_set_cfg("block_border_enabled", ch))
+        m_view.addAction(a_bbrd)
 
         m_view.addSeparator()
         a_r1 = QAction("Панель в 1 ряд", m_view)
@@ -2013,14 +2181,18 @@ class ScreenTranslatorApp:
         a_sf.triggered.connect(lambda ch: self._quick_set_cfg("freeze_frame_select", ch))
         m_eng.addAction(a_sf)
         m_eng.addSeparator()
-        for mc, mt in (("auto", "Авто (Онлайн→Офлайн)"), ("online", "Только Онлайн"), ("offline", "Только Офлайн")):
+        for mc, mt in (
+            ("auto", "Авто (Онлайн→Офлайн)"),
+            ("online", "Только Онлайн"),
+            ("offline", "Только Офлайн"),
+        ):
             am = QAction(mt, m_eng)
             am.setCheckable(True)
             am.setChecked(self.cfg["engine_mode"] == mc)
             am.triggered.connect(lambda _c, c=mc: self._quick_set_cfg("engine_mode", c))
             m_eng.addAction(am)
 
-        # 6. Скрытая панель, Профиль, Помощь, Настройки
+        # 6. Скрытая панель, Привязка, Профиль, Помощь, Настройки
         menu.addSeparator()
         a_hbar = QAction("Скрыть мини-панель (показ по наведению / клавише)", menu)
         a_hbar.setCheckable(True)
@@ -2062,12 +2234,6 @@ class ScreenTranslatorApp:
         save_config(self.cfg)
         self.settings.sync_external_config(self.cfg)
         self._on_config_changed(copy.deepcopy(self.cfg))
-
-    def _toggle_chameleon(self, enabled: bool) -> None:
-        self._quick_set_cfg("chameleon_bg", enabled)
-        for rid in list(self.sessions.keys()):
-            if not self.sessions[rid].is_frozen:
-                self._force_refresh_session(rid)
 
     def _toggle_ai_global(self, enabled: bool) -> None:
         self._quick_set_cfg("ai_enabled", bool(enabled))
@@ -2118,6 +2284,8 @@ class ScreenTranslatorApp:
         )
         self._dict_dlg.entry_updated.connect(self._on_dict_entry_updated)
         self._dict_dlg.show()
+        self._dict_dlg.raise_()
+        self._dict_dlg.activateWindow()
 
     def _on_dict_entry_updated(self, orig: str, new_tr: str, is_custom: bool) -> None:
         self.overlay.update_all_matching_original(orig, new_tr, is_custom)
@@ -2201,7 +2369,7 @@ class ScreenTranslatorApp:
         if self.test_overlay_active:
             self._snapshot_input_state()
             self._render_test_overlay()
-            self.settings.set_status("Показан тестовый оверлей — настрой цвета, шрифт и выделение!")
+            self.settings.set_status("Показан тестовый оверлей — настрой шрифты, обводку и цвета!")
         else:
             self.overlay.remove_region(self.TEST_REGION_ID)
             self.settings.set_status("Тестовый оверлей скрыт")
@@ -2211,10 +2379,15 @@ class ScreenTranslatorApp:
         cx = prim.x() + 50
         cy = prim.y() + 65
         lines = [
-            (f"{APP_NAME} — Тест внешнего вида плашек", False),
-            ("Пример обычного перевода строки интерфейса", False),
-            ("Плоскость (пример ручной правки словаря)", True),
-            (f"Кисть: {self.cfg['mod_brush'].upper()}  |  Область: {self.cfg['mod_area'].upper()}  |  Строки: {self.cfg['mod_line'].upper()}", False),
+            (f"{APP_NAME} — Тест внешнего вида плашек", False, "#2B313C", "#FFFFFF"),
+            ("Пример обычного перевода строки интерфейса", False, "#3A414D", "#FFFFFF"),
+            ("Плоскость (пример ручной правки словаря)", True, "#4A5260", "#FFFFFF"),
+            (
+                f"Кисть: {self.cfg['mod_brush'].upper()}  |  Область: {self.cfg['mod_area'].upper()}  |  Строки: {self.cfg['mod_line'].upper()}",
+                False,
+                "#232832",
+                "#FFFFFF",
+            ),
         ]
         demo_blocks = [
             TranslatedBlock(
@@ -2225,8 +2398,10 @@ class ScreenTranslatorApp:
                 machine_text=txt,
                 is_custom=is_cust,
                 compact=False,
+                chameleon_bg=cbg,
+                chameleon_fg=cfg_c,
             )
-            for i, (txt, is_cust) in enumerate(lines)
+            for i, (txt, is_cust, cbg, cfg_c) in enumerate(lines)
         ]
         self.overlay.set_region_blocks(self.TEST_REGION_ID, demo_blocks, self.cfg)
 
@@ -2250,7 +2425,9 @@ class ScreenTranslatorApp:
 
     def save_current_as_profile(self) -> None:
         if not self.sessions:
-            QMessageBox.information(self, APP_NAME, "Сначала выдели хотя бы одну область на экране.")
+            QMessageBox.information(
+                self.settings, APP_NAME, "Сначала выдели хотя бы одну область на экране."
+            )
             return
         name, ok = QInputDialog.getText(
             self.settings, "Сохранить профиль", "Название раскладки областей:"
@@ -2268,7 +2445,9 @@ class ScreenTranslatorApp:
 
     def update_profile_coords(self, name: str) -> None:
         if not self.sessions:
-            QMessageBox.information(self, APP_NAME, "Нет активных областей для пересохранения.")
+            QMessageBox.information(
+                self.settings, APP_NAME, "Нет активных областей для пересохранения."
+            )
             return
         self.profiles.save_profile(name, self._serialize_current_regions(), exe_name=None)
         self.settings.refresh_profiles_list()
@@ -2293,15 +2472,32 @@ class ScreenTranslatorApp:
             sess.sync_ui(self.cfg, ai_st, ai_tip)
         self.settings.set_status(f"Применён профиль «{name}»")
 
-    # ---------------- Изменение конфигурации ----------------
+    # ---------------- Изменение конфигурации (мгновенный «Хамелеон» и размытие) ----------------
 
     def _on_config_changed(self, new_cfg: dict[str, Any]) -> None:
         self.cfg = copy.deepcopy(new_cfg)
         self._update_tray_tooltip()
-        self.overlay.apply_config(self.cfg)
+
+        # Мгновенный пересчёт «Хамелеона» из последнего кадра (< 1 мс, без повторного OCR!)
+        if self.cfg.get("chameleon_bg", False):
+            for rid, sess in self.sessions.items():
+                blks = self.overlay.blocks_by_region.get(rid)
+                if blks and any(b.chameleon_bg is None for b in blks):
+                    recompute_blocks_chameleon(
+                        blks, sess.last_captured_img, sess.rect.topLeft(), sess.last_captured_dpr
+                    )
+
         ai_st, ai_tip = self._ai_status_pair()
-        for sess in self.sessions.values():
+        for rid, sess in self.sessions.items():
+            if sess.is_frozen:
+                sess.freeze_style = str(self.cfg.get("freeze_bg_style", sess.freeze_style))
+                self.overlay.set_region_frozen_style(rid, sess.freeze_style)
+                if sess.freeze_style == "acrylic" and sess.frozen_bg_under is None:
+                    raw_pm = self._capture_snapshot_pixmap_clean(sess.rect)
+                    sess.set_frozen_bg_under(raw_pm, int(self.cfg.get("freeze_blur_radius", 6)))
             sess.sync_ui(self.cfg, ai_st, ai_tip)
+
+        self.overlay.apply_config(self.cfg)
         if self.test_overlay_active:
             self._render_test_overlay()
 
@@ -2380,6 +2576,13 @@ class ScreenTranslatorApp:
                 w.show()
         return rgb, dpr
 
+    def _capture_snapshot_pixmap_clean(self, rect: QRect) -> QPixmap:
+        rgb, dpr = self._capture_clean(rect)
+        h, w, _ = rgb.shape
+        img = QImage(rgb.data, w, h, w * 3, QImage.Format.Format_RGB888).copy()
+        img.setDevicePixelRatio(dpr)
+        return QPixmap.fromImage(img)
+
     # ---------------- Управление монтажными областями ----------------
 
     def start_region_selection(self, add_mode: bool = False) -> None:
@@ -2413,16 +2616,26 @@ class ScreenTranslatorApp:
         self.sessions[rid] = sess
         self.overlay.set_region_geometry(rid, rect, is_clipped=False)
 
-        # Подключение всех сигналов мини-панели, рамки и подложки заморозки
         sess.bar.auto_toggled.connect(lambda val, r=rid: self._on_session_auto_toggled(r, val))
-        sess.bar.interval_changed.connect(lambda val, r=rid: self._on_session_interval_changed(r, val))
-        sess.bar.compact_toggled.connect(lambda val, r=rid: self._on_session_compact_toggled(r, val))
+        sess.bar.interval_changed.connect(
+            lambda val, r=rid: self._on_session_interval_changed(r, val)
+        )
+        sess.bar.compact_toggled.connect(
+            lambda val, r=rid: self._on_session_compact_toggled(r, val)
+        )
+        sess.bar.font_step_requested.connect(
+            lambda delta, r=rid: self._on_session_font_step(r, delta)
+        )
         sess.bar.eye_hold_started.connect(lambda r=rid: self._on_session_eye_hold(r, True))
         sess.bar.eye_hold_ended.connect(lambda r=rid: self._on_session_eye_hold(r, False))
         sess.bar.eye_toggle_clicked.connect(lambda r=rid: self._on_session_eye_toggle(r))
         sess.bar.freeze_toggled.connect(lambda val, r=rid: self._on_session_freeze_toggled(r, val))
-        sess.bar.freeze_style_selected.connect(lambda st, r=rid: self._on_session_freeze_style(r, st))
-        sess.bar.pin_win_toggled.connect(lambda val, r=rid: self._on_session_pin_win_toggled(r, val))
+        sess.bar.freeze_style_selected.connect(
+            lambda st, r=rid: self._on_session_freeze_style(r, st)
+        )
+        sess.bar.pin_win_toggled.connect(
+            lambda val, r=rid: self._on_session_pin_win_toggled(r, val)
+        )
         sess.bar.screenshot_clicked.connect(lambda r=rid: self._copy_region_screenshot(r))
         sess.bar.copy_all_clicked.connect(lambda r=rid: self._copy_region_all_text(r))
         sess.bar.ai_toggled.connect(self._toggle_ai_global)
@@ -2440,7 +2653,9 @@ class ScreenTranslatorApp:
         sess.frame.region_resized.connect(lambda new_r, r=rid: self._on_session_resized(r, new_r))
         sess.frame.top_edge_hovered.connect(lambda hov, r=rid: self._on_frame_top_hover(r, hov))
 
-        sess.backdrop.backdrop_dragging.connect(lambda delta, r=rid: self._on_session_moving(r, delta))
+        sess.backdrop.backdrop_dragging.connect(
+            lambda delta, r=rid: self._on_session_moving(r, delta)
+        )
         sess.backdrop.backdrop_dragged.connect(lambda r=rid: self._on_session_moved_done(r))
 
         sess.is_busy = True
@@ -2448,6 +2663,28 @@ class ScreenTranslatorApp:
         sess.sync_ui(self.cfg, ai_st, ai_tip)
         self._translate_session(sess, check_diff=False, already_marked_busy=True)
         return sess
+
+    def _on_session_font_step(self, rid: int, delta: int) -> None:
+        """Кнопки A− / A+ на мини-панели: независимо регулируют обычный или компактный (Aa) шрифт."""
+        sess = self.sessions.get(rid)
+        if not sess:
+            return
+        min_f = max(6, int(self.cfg.get("min_font_size", 8)))
+        if sess.compact_mode:
+            cur = int(self.cfg.get("compact_font_size", 9))
+            new_val = max(min_f, min(32, cur + delta))
+            self.cfg["compact_font_size"] = new_val
+            label = f"Компактный шрифт Aa: {new_val} pt (минимум: {min_f} pt)"
+        else:
+            cur = int(self.cfg.get("font_size", 12))
+            new_val = max(min_f, min(36, cur + delta))
+            self.cfg["font_size"] = new_val
+            label = f"Обычный шрифт: {new_val} pt"
+
+        save_config(self.cfg)
+        self.settings.sync_external_config(self.cfg)
+        self.overlay.apply_config(self.cfg)
+        self.settings.set_status(label)
 
     def _on_frame_top_hover(self, rid: int, hovered: bool) -> None:
         sess = self.sessions.get(rid)
@@ -2518,14 +2755,12 @@ class ScreenTranslatorApp:
             sess.last_ocr_signature = ""
             self._translate_session(sess, check_diff=False)
 
-    def _capture_snapshot_pixmap_clean(self, rect: QRect) -> QPixmap:
-        rgb, dpr = self._capture_clean(rect)
-        h, w, _ = rgb.shape
-        from PyQt6.QtGui import QImage
-
-        img = QImage(rgb.data, w, h, w * 3, QImage.Format.Format_RGB888).copy()
-        img.setDevicePixelRatio(dpr)
-        return QPixmap.fromImage(img)
+    def _refresh_frozen_glass_underneath(self, sess: RegionSession) -> None:
+        """Переснимает свежий фон под замороженным стикером и размывает его через Pillow."""
+        if not sess.is_frozen or sess.freeze_style != "acrylic":
+            return
+        raw_pm = self._capture_snapshot_pixmap_clean(sess.rect)
+        sess.set_frozen_bg_under(raw_pm, int(self.cfg.get("freeze_blur_radius", 6)))
 
     def _on_session_freeze_toggled(self, rid: int, frozen: bool) -> None:
         sess = self.sessions.get(rid)
@@ -2533,15 +2768,23 @@ class ScreenTranslatorApp:
             return
         sess.is_frozen = bool(frozen)
         if sess.is_frozen:
-            sess.next_scan_version()  # Отменяем любые фоновые OCR-обновления
+            sess.next_scan_version()
             sess.is_busy = False
             sess.freeze_style = str(self.cfg.get("freeze_bg_style", "acrylic"))
             sess.frozen_anchor_pos = QPoint(sess.rect.topLeft())
-            sess.frozen_snapshot = self._capture_snapshot_pixmap_clean(sess.rect)
+            clean_pm = self._capture_snapshot_pixmap_clean(sess.rect)
+            sess.frozen_snapshot = clean_pm
+            if sess.freeze_style == "acrylic":
+                sess.set_frozen_bg_under(clean_pm, int(self.cfg.get("freeze_blur_radius", 6)))
+            else:
+                sess.set_frozen_bg_under(None, 0)
+            self.overlay.set_region_frozen_style(rid, sess.freeze_style)
             self.overlay.set_region_geometry(rid, sess.rect, is_clipped=True)
             self.settings.set_status("Область заморожена (стикер-заметка)")
         else:
             sess.frozen_snapshot = None
+            sess.set_frozen_bg_under(None, 0)
+            self.overlay.set_region_frozen_style(rid, None)
             self.overlay.set_region_geometry(rid, sess.rect, is_clipped=False)
             sess.last_captured_img = None
             sess.last_ocr_signature = ""
@@ -2566,6 +2809,9 @@ class ScreenTranslatorApp:
         if style == "snapshot" and sess.frozen_snapshot is None:
             sess.frozen_anchor_pos = QPoint(sess.rect.topLeft())
             sess.frozen_snapshot = self._capture_snapshot_pixmap_clean(sess.rect)
+        elif style == "acrylic":
+            self._refresh_frozen_glass_underneath(sess)
+        self.overlay.set_region_frozen_style(rid, style)
         ai_st, ai_tip = self._ai_status_pair()
         sess.sync_ui(self.cfg, ai_st, ai_tip)
         self.overlay.raise_()
@@ -2626,9 +2872,7 @@ class ScreenTranslatorApp:
         if saved_path and mode == "file":
             self.settings.set_status(f"Скриншот сохранён: {os.path.basename(saved_path)}")
         elif saved_path:
-            self.settings.set_status(
-                f"Скриншот скопирован (картинка + файл) и сохранён в Screenshots"
-            )
+            self.settings.set_status("Скриншот скопирован (картинка + файл) и сохранён в Screenshots")
         else:
             self.settings.set_status("Скриншот области скопирован в буфер обмена")
 
@@ -2678,11 +2922,17 @@ class ScreenTranslatorApp:
         if not sess:
             return
         sess.is_fast_moving = False
-        ai_st, ai_tip = self._ai_status_pair()
-        sess.sync_ui(self.cfg, ai_st, ai_tip)
         if sess.is_frozen:
+            # Переснимаем и заново размываем новый фон под перенесённым матовым стеклом!
+            if sess.freeze_style == "acrylic":
+                self._refresh_frozen_glass_underneath(sess)
+            ai_st, ai_tip = self._ai_status_pair()
+            sess.sync_ui(self.cfg, ai_st, ai_tip)
             self.overlay.raise_()
             return
+
+        ai_st, ai_tip = self._ai_status_pair()
+        sess.sync_ui(self.cfg, ai_st, ai_tip)
         sess.last_captured_img = None
         sess.last_ocr_signature = ""
         sess.elapsed_ms = 0
@@ -2697,7 +2947,6 @@ class ScreenTranslatorApp:
         self.last_region_rect = QRect(new_rect)
         sess.bar.place_for_region(sess.rect)
         if sess.is_frozen:
-            # Кадрирование в реальном времени без повторного OCR!
             self.overlay.set_region_geometry(rid, sess.rect, is_clipped=True)
             ai_st, ai_tip = self._ai_status_pair()
             sess.sync_ui(self.cfg, ai_st, ai_tip)
@@ -2717,6 +2966,8 @@ class ScreenTranslatorApp:
                 sess.pinned_offset = sess.rect.topLeft() - wrect.topLeft()
 
         if sess.is_frozen:
+            if sess.freeze_style == "acrylic":
+                self._refresh_frozen_glass_underneath(sess)
             self.overlay.set_region_geometry(rid, sess.rect, is_clipped=True)
             ai_st, ai_tip = self._ai_status_pair()
             sess.sync_ui(self.cfg, ai_st, ai_tip)
@@ -2790,6 +3041,7 @@ class ScreenTranslatorApp:
 
         scan_ver = sess.next_scan_version()
         sess.last_captured_img = rgb
+        sess.last_captured_dpr = dpr
         sess.is_busy = True
         ai_st, ai_tip = self._ai_status_pair()
         sess.sync_ui(self.cfg, ai_st, ai_tip)
@@ -2822,7 +3074,6 @@ class ScreenTranslatorApp:
         cur_sig: str,
         unchanged_anti_flicker: bool,
     ) -> None:
-        # Защита от «призраков»: проверяем существование области и актуальность scan_version!
         if rid == self.FULLSCREEN_REGION_ID:
             if scan_ver != self._fs_scan_ver:
                 return
@@ -2872,17 +3123,14 @@ class ScreenTranslatorApp:
         dt = self.tick_timer.interval()
         now = time.monotonic()
 
-        # 1. Отслеживание привязанных окон (каждые 100 мс)
         if now - self._last_window_track_ts >= 0.10:
             self._last_window_track_ts = now
             self._track_pinned_windows()
 
-        # 2. Автооткрытие профиля по активному .exe (каждые 500 мс)
         if self.cfg.get("auto_profile_by_exe", True) and (now - self._last_exe_check_ts >= 0.50):
             self._last_exe_check_ts = now
             self._check_auto_profile_by_exe()
 
-        # 3. Анимация загрузки и цикл автообновления областей (от 150 мс)
         show_prog = bool(self.cfg.get("show_progress_bar", True))
         for sess in list(self.sessions.values()):
             if sess.is_busy:
@@ -2928,6 +3176,8 @@ class ScreenTranslatorApp:
                         sess.rect.translate(delta)
                         if sess.is_frozen:
                             sess.frozen_anchor_pos += delta
+                            if sess.freeze_style == "acrylic":
+                                self._refresh_frozen_glass_underneath(sess)
                         self.overlay.translate_region_blocks(rid, delta, sess.rect)
                         sess.sync_ui(self.cfg, ai_st, ai_tip)
 
@@ -3054,7 +3304,6 @@ class ScreenTranslatorApp:
         logger.info("Завершение работы %s...", APP_NAME)
         self.input_timer.stop()
         self.tick_timer.stop()
-        # Ждём активные фоновые потоки перед закрытием
         workers: list[Any] = [s.worker for s in self.sessions.values() if s.worker is not None]
         if self._fs_worker is not None:
             workers.append(self._fs_worker)

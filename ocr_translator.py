@@ -8,12 +8,14 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Optional
 
 import numpy as np
+from PIL import Image, ImageEnhance, ImageFilter
 from PyQt6.QtCore import QPoint, QRect, QThread, pyqtSignal
 from PyQt6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPixmap
 
@@ -22,6 +24,7 @@ from core_config import (
     DictionaryCache,
     detect_script_lang,
     is_already_target_lang,
+    is_garbage_ocr_text,
     is_pure_symbols_or_numbers,
     lang_code_for_argos,
     lang_code_for_google,
@@ -58,7 +61,7 @@ class WordItem:
 
 
 # =============================================================================
-# ЗАХВАТ ЭКРАНА, DIFF КАДРОВ И АДАПТИВНЫЙ ФОН «ХАМЕЛЕОН»
+# ЗАХВАТ ЭКРАНА, DIFF КАДРОВ, РАЗМЫТИЕ PILLOW И «ХАМЕЛЕОН»
 # =============================================================================
 
 def get_virtual_geometry() -> QRect:
@@ -112,6 +115,36 @@ def capture_virtual_pixmap(rect: QRect) -> QPixmap:
     return QPixmap.fromImage(img)
 
 
+def make_blurred_pixmap(pixmap: QPixmap, radius: int) -> QPixmap:
+    """Создаёт управляемо размытый QPixmap (GaussianBlur через Pillow) без утечек памяти."""
+    if pixmap.isNull() or radius <= 0:
+        return pixmap
+    try:
+        dpr = float(pixmap.devicePixelRatio()) or 1.0
+        qimg = pixmap.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+        w, h = qimg.width(), qimg.height()
+        if w <= 1 or h <= 1:
+            return pixmap
+        bpl = qimg.bytesPerLine()
+        ptr = qimg.constBits()
+        ptr.setsize(h * bpl)
+        arr = (
+            np.frombuffer(ptr, dtype=np.uint8)
+            .reshape((h, bpl))[:, : w * 4]
+            .reshape((h, w, 4))
+            .copy()
+        )
+        pil_img = Image.fromarray(arr, mode="RGBA")
+        blurred = pil_img.filter(ImageFilter.GaussianBlur(radius=float(radius) * dpr))
+        out_bytes = blurred.tobytes("raw", "RGBA")
+        out_qimg = QImage(out_bytes, w, h, w * 4, QImage.Format.Format_RGBA8888).copy()
+        out_qimg.setDevicePixelRatio(dpr)
+        return QPixmap.fromImage(out_qimg)
+    except Exception as exc:
+        logger.debug("Ошибка GaussianBlur: %s", exc)
+        return pixmap
+
+
 def images_differ(
     img1: Optional[np.ndarray], img2: np.ndarray, threshold: float = 1.3
 ) -> bool:
@@ -144,7 +177,6 @@ def sample_block_chameleon_colors(
         return "#1E222A", "#FFFFFF"
 
     samples: list[np.ndarray] = []
-    # Верхняя и нижняя полосы периметра
     top_end = min(oy2, oy1 + pad)
     bot_start = max(oy1, oy2 - pad)
     if top_end > oy1:
@@ -152,7 +184,6 @@ def sample_block_chameleon_colors(
     if oy2 > bot_start:
         samples.append(rgb_img[bot_start:oy2, ox1:ox2].reshape(-1, 3))
 
-    # Левая и правая полосы периметра
     left_end = min(ox2, ox1 + pad)
     right_start = max(ox1, ox2 - pad)
     if left_end > ox1:
@@ -174,6 +205,22 @@ def sample_block_chameleon_colors(
     luminance = 0.299 * r + 0.587 * g + 0.114 * b
     fg_hex = "#111418" if luminance > 138.0 else "#FFFFFF"
     return bg_hex, fg_hex
+
+
+def recompute_blocks_chameleon(
+    blocks: list[TranslatedBlock],
+    rgb_img: Optional[np.ndarray],
+    origin: QPoint,
+    dpr: float,
+) -> bool:
+    """Мгновенно пересчитывает цвета «Хамелеона» из последнего кадра без повторного OCR."""
+    if rgb_img is None or not blocks:
+        return False
+    for blk in blocks:
+        bg_hex, fg_hex = sample_block_chameleon_colors(rgb_img, blk.global_rect, origin, dpr)
+        blk.chameleon_bg = bg_hex
+        blk.chameleon_fg = fg_hex
+    return True
 
 
 def compute_ocr_signature(ocr_items: list[tuple[QRect, str]]) -> str:
@@ -234,7 +281,6 @@ class AIKeyCascade:
         return "Активен"
 
     def get_indicator_status(self, cfg: dict[str, Any]) -> tuple[str, str]:
-        """Возвращает (state: 'green'|'yellow'|'red'|'off', tooltip_text)."""
         if not cfg.get("ai_enabled", False):
             return "off", "ИИ-перевод выключен (нажми ЛКМ для включения)"
 
@@ -272,7 +318,7 @@ class AIKeyCascade:
             if avail_indices[0] == 0:
                 return (
                     "green",
-                    f"ИИ-перевод активен (основной ключ #{1}):\n{details}",
+                    f"ИИ-перевод активен (основной ключ #1):\n{details}",
                 )
             return (
                 "yellow",
@@ -288,10 +334,10 @@ class AIKeyCascade:
             f"You are a precise UI and screen text translator. "
             f"Translate each numbered line from {src_hint} into {tgt_name}. "
             f"{ctx_line} "
-            f"Rules: preserve the exact marker ⟦index⟧ at the start of every line; "
+            f"Rules: preserve the exact marker [#index#] at the start of every line; "
             f"keep translations concise and natural; do not add explanations, notes, or markdown."
         )
-        user_prompt = "\n".join(f"⟦{i}⟧ {s}" for i, s in enumerate(texts))
+        user_prompt = "\n".join(f"[#{i}#] {s}" for i, s in enumerate(texts))
         return system_prompt, user_prompt
 
     @staticmethod
@@ -300,11 +346,11 @@ class AIKeyCascade:
             return None
         cleaned = raw_text.strip()
         if len(originals) == 1:
-            one = re.sub(r"^⟦\s*0\s*⟧\s*", "", cleaned).strip()
+            one = re.sub(r"^\[#\s*0\s*#\]\s*", "", cleaned).strip()
             return [one] if one else None
 
         parsed: dict[int, str] = {}
-        for m in re.finditer(r"⟦\s*(\d+)\s*⟧\s*([^\n⟦]*)", cleaned):
+        for m in re.finditer(r"\[#\s*(\d+)\s*#\]\s*([^\n]*)", cleaned):
             idx = int(m.group(1))
             if 0 <= idx < len(originals):
                 parsed[idx] = m.group(2).strip()
@@ -313,7 +359,10 @@ class AIKeyCascade:
 
         lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
         if len(lines) == len(originals):
-            return [re.sub(r"^⟦\s*\d+\s*⟧\s*", "", ln).strip() or originals[i] for i, ln in enumerate(lines)]
+            return [
+                re.sub(r"^\[#\s*\d+\s*#\]\s*", "", ln).strip() or originals[i]
+                for i, ln in enumerate(lines)
+            ]
         return None
 
     @staticmethod
@@ -447,7 +496,7 @@ class AIKeyCascade:
 
 
 # =============================================================================
-# ГИБРИДНЫЙ OCR (WINDOWS OCR + RAPIDOCR) И КАСКАД ПЕРЕВОДЧИКОВ
+# ГИБРИДНЫЙ OCR (УСИЛЕННЫЙ WINDOWS OCR + RAPIDOCR) И КАСКАД ПЕРЕВОДЧИКОВ
 # =============================================================================
 
 class TranslationEngine:
@@ -460,6 +509,8 @@ class TranslationEngine:
         self._winocr_available = False
         self._winocr_langs: list[str] = []
         self._winocr_error: str = ""
+        self._google_cooldown_until: float = 0.0
+        self._last_google_req_ts: float = 0.0
         self._check_winocr()
 
     def _check_winocr(self) -> None:
@@ -502,15 +553,23 @@ class TranslationEngine:
             self._rapid_ocr = RapidOCR()
         return self._rapid_ocr
 
-    def _pick_winocr_tag(self, src_lang: str, tgt_lang: str) -> Optional[str]:
+    def _pick_winocr_tag(
+        self, src_lang: str, tgt_lang: str, skip_target: bool
+    ) -> Optional[str]:
+        """Выбирает профиль WinOCR: при переводе на RU/UK предпочитает ru-профиль (читает и RU, и EN без кракозябр)."""
         if not self._winocr_available:
             return None
         preferred: list[str] = []
-        if src_lang != "auto":
-            preferred.append(src_lang.lower())
-        if src_lang == "auto" and tgt_lang in ("ru", "uk"):
+        # Критический фикс v3.3: даже если выбран src='en', при tgt='ru' + skip_target берём ru-профиль!
+        if tgt_lang in ("ru", "uk") and skip_target and src_lang in ("auto", "en"):
             preferred.extend(["ru", "en"])
-        elif src_lang == "auto":
+        elif src_lang != "auto":
+            preferred.append(src_lang.lower())
+            if tgt_lang in ("ru", "uk"):
+                preferred.append("ru")
+        elif tgt_lang in ("ru", "uk"):
+            preferred.extend(["ru", "en"])
+        else:
             preferred.extend(["en", "ru"])
 
         for pref in preferred:
@@ -518,6 +577,38 @@ class TranslationEngine:
                 if tag == pref or tag.startswith(pref + "-"):
                     return tag
         return self._winocr_langs[0] if self._winocr_langs else None
+
+    @staticmethod
+    def _preprocess_for_winocr(
+        rgb_img: np.ndarray, enhance: bool
+    ) -> tuple[np.ndarray, float]:
+        """Адаптивный апскейл 2x + мягкий автоконтраст для мелких тёмных шрифтов (3ds Max)."""
+        if not enhance:
+            return rgb_img, 1.0
+        h, w, _ = rgb_img.shape
+        pixels = h * w
+        if pixels > 2_400_000:
+            scale = 1.0
+        elif pixels > 900_000:
+            scale = 1.5
+        else:
+            scale = 2.0
+
+        pil_img = Image.fromarray(rgb_img, mode="RGB")
+        # Для тёмных интерфейсов (3ds Max, IDE, Dark Mode) чуть поднимаем контраст и резкость
+        mean_luma = float(np.mean(rgb_img[::4, ::4]))
+        if mean_luma < 115.0:
+            pil_img = ImageEnhance.Contrast(pil_img).enhance(1.38)
+            pil_img = ImageEnhance.Sharpness(pil_img).enhance(1.35)
+        elif scale > 1.0:
+            pil_img = ImageEnhance.Sharpness(pil_img).enhance(1.15)
+
+        if scale > 1.0:
+            new_w = max(1, int(round(w * scale)))
+            new_h = max(1, int(round(h * scale)))
+            pil_img = pil_img.resize((new_w, new_h), Image.Resampling.BICUBIC)
+
+        return np.asarray(pil_img, dtype=np.uint8), scale
 
     def _recognize_winocr(
         self,
@@ -527,13 +618,16 @@ class TranslationEngine:
         src_lang: str,
         tgt_lang: str,
         skip_target: bool,
+        enhance: bool,
     ) -> list[tuple[QRect, str]]:
         from winrt.windows.globalization import Language
         from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
         from winrt.windows.media.ocr import OcrEngine
         from winrt.windows.storage.streams import DataWriter
 
-        tag = self._pick_winocr_tag(src_lang, tgt_lang)
+        tag = self._pick_winocr_tag(src_lang, tgt_lang, skip_target)
+        proc_rgb, scale = self._preprocess_for_winocr(rgb_img, enhance=enhance)
+        eff_dpr = dpr * scale
 
         async def _run() -> list[tuple[QRect, str]]:
             engine = (
@@ -546,11 +640,11 @@ class TranslationEngine:
             if engine is None:
                 return []
 
-            h, w, _ = rgb_img.shape
+            h, w, _ = proc_rgb.shape
             bgra = np.empty((h, w, 4), dtype=np.uint8)
-            bgra[:, :, 0] = rgb_img[:, :, 2]
-            bgra[:, :, 1] = rgb_img[:, :, 1]
-            bgra[:, :, 2] = rgb_img[:, :, 0]
+            bgra[:, :, 0] = proc_rgb[:, :, 2]
+            bgra[:, :, 1] = proc_rgb[:, :, 1]
+            bgra[:, :, 2] = proc_rgb[:, :, 0]
             bgra[:, :, 3] = 255
 
             writer = DataWriter()
@@ -574,8 +668,10 @@ class TranslationEngine:
                     nonlocal cur_words, cur_rect
                     if cur_words and cur_rect is not None:
                         seg_text = " ".join(cur_words).strip()
-                        if seg_text and (
-                            not skip_target or not is_already_target_lang(seg_text, tgt_lang)
+                        if (
+                            seg_text
+                            and not is_garbage_ocr_text(seg_text)
+                            and (not skip_target or not is_already_target_lang(seg_text, tgt_lang))
                         ):
                             out.append((cur_rect, seg_text))
                     cur_words = []
@@ -587,17 +683,21 @@ class TranslationEngine:
                         continue
                     br = wd.bounding_rect
                     wr = QRect(
-                        int(round(br.x / dpr)) + origin.x(),
-                        int(round(br.y / dpr)) + origin.y(),
-                        max(8, int(round(br.width / dpr))),
-                        max(12, int(round(br.height / dpr))),
+                        int(round(br.x / eff_dpr)) + origin.x(),
+                        int(round(br.y / eff_dpr)) + origin.y(),
+                        max(8, int(round(br.width / eff_dpr))),
+                        max(12, int(round(br.height / eff_dpr))),
                     )
-                    if skip_target and is_already_target_lang(wtxt, tgt_lang) and not is_pure_symbols_or_numbers(wtxt):
+                    if (
+                        skip_target
+                        and is_already_target_lang(wtxt, tgt_lang)
+                        and not is_pure_symbols_or_numbers(wtxt)
+                    ):
                         flush()
                         continue
 
                     if cur_rect is not None and (wr.left() - cur_rect.right()) > max(
-                        20, int(wr.height() * 1.55)
+                        18, int(wr.height() * 1.45)
                     ):
                         flush()
                     cur_words.append(wtxt)
@@ -628,6 +728,8 @@ class TranslationEngine:
                 continue
             if not text or score < 0.45:
                 continue
+            if is_garbage_ocr_text(text):
+                continue
             if skip_target and is_already_target_lang(text, tgt_lang):
                 continue
             xs = [p[0] for p in box]
@@ -646,6 +748,7 @@ class TranslationEngine:
         tgt = str(cfg.get("target_lang", "ru"))
         ocr_mode = str(cfg.get("ocr_mode", "auto"))
         skip_target = bool(cfg.get("skip_target_lang", True))
+        enhance = bool(cfg.get("winocr_enhance", True))
         is_cjk = src in ("zh", "ja", "ko")
 
         with self._ocr_lock:
@@ -655,7 +758,7 @@ class TranslationEngine:
             if self._winocr_available and ocr_mode in ("auto", "winocr"):
                 try:
                     items = self._recognize_winocr(
-                        rgb_img, origin, dpr, src, tgt, skip_target
+                        rgb_img, origin, dpr, src, tgt, skip_target, enhance
                     )
                     if items or ocr_mode == "winocr":
                         return items, "WinOCR"
@@ -669,9 +772,23 @@ class TranslationEngine:
                         raise
             return self._recognize_rapid(rgb_img, origin, dpr, tgt, skip_target), "RapidOCR"
 
-    def _translate_online_chunked(
-        self, texts: list[str], src: str, tgt: str, timeout: float = 5.5
+    # ---------------- Онлайн-переводчики: Google (безопасные пакеты) + MyMemory ----------------
+
+    def _throttle_google(self) -> None:
+        now = time.monotonic()
+        wait = 0.36 - (now - self._last_google_req_ts)
+        if wait > 0:
+            time.sleep(wait)
+        self._last_google_req_ts = time.monotonic()
+
+    def _translate_google_chunked(
+        self, texts: list[str], src: str, tgt: str, timeout: float = 7.0
     ) -> list[str]:
+        now = time.monotonic()
+        if now < self._google_cooldown_until:
+            rem = int(self._google_cooldown_until - now)
+            raise RuntimeError(f"Google на паузе ({rem}с после лимита)")
+
         from deep_translator import GoogleTranslator
 
         g_src = lang_code_for_google(src)
@@ -681,8 +798,8 @@ class TranslationEngine:
         cur_chunk: list[str] = []
         cur_len = 0
         for t in texts:
-            clean = t.replace("\n", " ").strip()
-            if cur_chunk and (cur_len + len(clean) + 12 > 2400 or len(cur_chunk) >= 35):
+            clean = re.sub(r"\s+", " ", t.replace("\n", " ")).strip()
+            if cur_chunk and (cur_len + len(clean) + 12 > 2600 or len(cur_chunk) >= 35):
                 chunks.append(cur_chunk)
                 cur_chunk = []
                 cur_len = 0
@@ -694,42 +811,121 @@ class TranslationEngine:
         results: list[str] = []
 
         def translate_chunk(ch: list[str]) -> list[str]:
+            self._throttle_google()
             if len(ch) == 1:
                 r = GoogleTranslator(source=g_src, target=g_tgt).translate(ch[0])
                 return [r if r else ch[0]]
-            marked = "\n".join(f"⟦{i}⟧ {s}" for i, s in enumerate(ch))
-            tr = GoogleTranslator(source=g_src, target=g_tgt).translate(marked)
+
+            # Попытка 1: чистые переносы строк (1 запрос на весь блок, без ломки редких символов)
+            joined = "\n".join(ch)
+            tr = GoogleTranslator(source=g_src, target=g_tgt).translate(joined)
             if tr:
+                lines = [ln.strip() for ln in tr.splitlines() if ln.strip()]
+                if len(lines) == len(ch):
+                    return lines
+
+            # Попытка 2: ASCII-маркеры [#i#]
+            self._throttle_google()
+            marked = "\n".join(f"[#{i}#] {s}" for i, s in enumerate(ch))
+            tr2 = GoogleTranslator(source=g_src, target=g_tgt).translate(marked)
+            if tr2:
                 parsed: dict[int, str] = {}
-                for m in re.finditer(r"⟦\s*(\d+)\s*⟧\s*([^\n⟦]*)", tr):
+                for m in re.finditer(r"\[#\s*(\d+)\s*#\]\s*([^\n]*)", tr2):
                     idx = int(m.group(1))
                     if 0 <= idx < len(ch):
                         parsed[idx] = m.group(2).strip()
                 if len(parsed) == len(ch):
                     return [parsed[i] or ch[i] for i in range(len(ch))]
-                lines = [ln.strip() for ln in tr.splitlines() if ln.strip()]
-                if len(lines) == len(ch):
-                    return [re.sub(r"^⟦\s*\d+\s*⟧\s*", "", ln) for ln in lines]
 
+            # Попытка 3: мини-группы по 6 строк со строгим троттлингом (без превышения 5 req/sec)
             fallback_out: list[str] = []
-            for start in range(0, len(ch), 4):
-                sub = ch[start : start + 4]
+            for start in range(0, len(ch), 6):
+                sub = ch[start : start + 6]
+                self._throttle_google()
                 sub_tr = GoogleTranslator(source=g_src, target=g_tgt).translate("\n".join(sub))
                 sub_lines = [ln.strip() for ln in (sub_tr or "").splitlines() if ln.strip()]
                 if len(sub_lines) == len(sub):
                     fallback_out.extend(sub_lines)
                 else:
-                    for item in sub:
-                        one = GoogleTranslator(source=g_src, target=g_tgt).translate(item)
-                        fallback_out.append(one if one else item)
-                        time.sleep(0.08)
+                    fallback_out.extend(
+                        sub_lines[i] if i < len(sub_lines) else sub[i]
+                        for i in range(len(sub))
+                    )
             return fallback_out
 
-        with ThreadPoolExecutor(max_workers=1) as ex:
-            for ch in chunks:
-                fut = ex.submit(translate_chunk, ch)
-                results.extend(fut.result(timeout=timeout))
-        return results
+        try:
+            with ThreadPoolExecutor(max_workers=1) as ex:
+                for ch in chunks:
+                    fut = ex.submit(translate_chunk, ch)
+                    results.extend(fut.result(timeout=timeout))
+            return results
+        except Exception as exc:
+            low = str(exc).lower()
+            if "too many requests" in low or "429" in low:
+                self._google_cooldown_until = time.monotonic() + 45.0
+                logger.warning("Google Translate вернул лимит запросов — пауза 45с, переход на резерв.")
+            raise
+
+    def _translate_mymemory_chunked(
+        self, texts: list[str], src: str, tgt: str, timeout: float = 6.0
+    ) -> list[str]:
+        """Бесплатный резервный онлайн-переводчик MyMemory (срабатывает при паузе Google)."""
+        m_tgt = lang_code_for_google(tgt)
+        ctx = ssl.create_default_context()
+
+        # Группируем по языку и по лимиту 420 символов на запрос MyMemory
+        out: list[str] = list(texts)
+        batches: list[tuple[str, list[int], list[str]]] = []
+        cur_src = ""
+        cur_idx: list[int] = []
+        cur_txts: list[str] = []
+        cur_len = 0
+
+        for idx, raw_t in enumerate(texts):
+            clean = re.sub(r"\s+", " ", raw_t.replace("\n", " ")).strip()
+            d_src = detect_script_lang(clean) if src == "auto" else src
+            m_src = lang_code_for_google(d_src)
+            if m_src == m_tgt:
+                continue
+            if (
+                cur_txts
+                and (m_src != cur_src or cur_len + len(clean) + 4 > 420 or len(cur_txts) >= 8)
+            ):
+                batches.append((cur_src, cur_idx, cur_txts))
+                cur_idx, cur_txts, cur_len = [], [], 0
+            cur_src = m_src
+            cur_idx.append(idx)
+            cur_txts.append(clean)
+            cur_len += len(clean) + 4
+        if cur_txts:
+            batches.append((cur_src, cur_idx, cur_txts))
+
+        for m_src, idxs, sub_txts in batches:
+            query = "\n".join(sub_txts)
+            params = urllib.parse.urlencode({"q": query, "langpair": f"{m_src}|{m_tgt}"})
+            url = f"https://api.mymemory.translated.net/get?{params}"
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "ScreenTranslatorPro/3.3"}
+            )
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            status = int(data.get("responseStatus", 0))
+            tr_text = str(data.get("responseData", {}).get("translatedText", "")).strip()
+            if status != 200 or not tr_text or "MYMEMORY WARNING" in tr_text.upper():
+                raise RuntimeError(f"MyMemory HTTP/status={status}")
+
+            lines = [ln.strip() for ln in tr_text.splitlines() if ln.strip()]
+            if len(lines) == len(sub_txts):
+                for idx_i, tr_ln in zip(idxs, lines):
+                    out[idx_i] = tr_ln
+            elif len(sub_txts) == 1:
+                out[idxs[0]] = tr_text
+            else:
+                for pos, idx_i in enumerate(idxs):
+                    out[idx_i] = lines[pos] if pos < len(lines) else sub_txts[pos]
+            time.sleep(0.12)
+
+        return out
 
     def _translate_offline_single(self, text: str, src: str, tgt: str) -> str:
         import argostranslate.translate as at
@@ -759,27 +955,36 @@ class TranslationEngine:
     def _translate_classic(
         self, texts: list[str], src: str, tgt: str, mode: str
     ) -> tuple[list[str], str]:
-        if mode == "online":
-            return self._translate_online_chunked(texts, src, tgt, timeout=6.0), "Онлайн"
         if mode == "offline":
             return [self._translate_offline_single(t, src, tgt) for t in texts], "Офлайн"
+
+        # Онлайн-каскад: Google → MyMemory (резерв)
         try:
-            return self._translate_online_chunked(texts, src, tgt, timeout=4.5), "Онлайн (Авто)"
-        except Exception as online_err:
+            return self._translate_google_chunked(texts, src, tgt, timeout=7.5), "Онлайн (Google)"
+        except Exception as g_err:
+            logger.info("Google недоступен (%s), пробуем резерв MyMemory...", g_err)
             try:
                 return (
-                    [self._translate_offline_single(t, src, tgt) for t in texts],
-                    "Офлайн (Авто-резерв)",
+                    self._translate_mymemory_chunked(texts, src, tgt, timeout=6.5),
+                    "Онлайн (MyMemory)",
                 )
-            except Exception as offline_err:
-                raise RuntimeError(
-                    f"Онлайн недоступен ({online_err}), офлайн-пакеты не готовы ({offline_err})"
-                )
+            except Exception as mm_err:
+                if mode == "online":
+                    raise RuntimeError(f"Онлайн недоступен: Google ({g_err}); MyMemory ({mm_err})")
+                logger.info("MyMemory недоступен (%s), переход на офлайн Argos...", mm_err)
+                try:
+                    return (
+                        [self._translate_offline_single(t, src, tgt) for t in texts],
+                        "Офлайн (Авто-резерв)",
+                    )
+                except Exception as off_err:
+                    raise RuntimeError(
+                        f"Онлайн недоступен ({g_err}), офлайн-пакеты не готовы ({off_err})"
+                    )
 
     def translate_texts(
         self, texts: list[str], cfg: dict[str, Any]
     ) -> tuple[list[tuple[str, bool, str]], str, int]:
-        """Возвращает список (active_text, is_custom, machine_text), метку движка и число кэш-хитов."""
         if not texts:
             return [], "Нет текста", 0
 
@@ -795,7 +1000,6 @@ class TranslationEngine:
         missing_for_translator: list[str] = []
         cache_hits = 0
 
-        # 1. Ищем по исходной строке в постоянном словаре-кэше
         for idx, orig in enumerate(texts):
             cached = self.cache.get(orig, src, tgt)
             if cached is not None:
@@ -810,9 +1014,8 @@ class TranslationEngine:
         if not missing_originals:
             return [x or ("", False, "") for x in final_out], "Словарь-кэш (мгновенно)", cache_hits
 
-        # 2. Каскад: ИИ (если включён) → Классический (Онлайн / Офлайн)
         used_mode = ""
-        translated_missing: Optional[list[str]] = None
+        translated_missing: list[str]
         if use_ai:
             try:
                 translated_missing, used_mode = self.ai_cascade.translate_cascade(
@@ -829,7 +1032,6 @@ class TranslationEngine:
                 missing_for_translator, src, tgt, mode
             )
 
-        # 3. Сохраняем в словарь строго по ИСХОДНОЙ строке (orig), а не по разбитой CamelCase!
         new_pairs: list[tuple[str, str]] = []
         for idx, orig, tr in zip(missing_indices, missing_originals, translated_missing):
             tr_clean = (tr or orig).strip()
@@ -845,7 +1047,6 @@ class TranslationEngine:
 # =============================================================================
 
 class TranslateWorker(QThread):
-    # region_id, scan_version, blocks, status_info, ocr_signature, unchanged_anti_flicker
     finished_ok = pyqtSignal(int, int, list, str, str, bool)
     finished_err = pyqtSignal(int, int, str)
 
@@ -879,7 +1080,6 @@ class TranslateWorker(QThread):
             )
             cur_sig = compute_ocr_signature(ocr_items)
 
-            # Антимигание для видео/субтитров: при схожести текста ≥ 90% не дёргаем переводчик и UI
             threshold = float(self.cfg.get("anti_flicker_threshold", 0.90))
             if self.prev_ocr_signature and ocr_signatures_similar(
                 self.prev_ocr_signature, cur_sig, threshold
@@ -908,15 +1108,12 @@ class TranslateWorker(QThread):
             texts = [t for _, t in ocr_items]
             translated_tuples, used_mode, hits = self.engine.translate_texts(texts, self.cfg)
 
-            use_chameleon = bool(self.cfg.get("chameleon_bg", False))
+            # Всегда замеряем цвета «Хамелеона» (<0.5 мс на кадр), чтобы галочка срабатывала мгновенно!
             blocks: list[TranslatedBlock] = []
             for (rect, orig), (tr_text, is_cust, mach_text) in zip(ocr_items, translated_tuples):
-                ch_bg: Optional[str] = None
-                ch_fg: Optional[str] = None
-                if use_chameleon:
-                    ch_bg, ch_fg = sample_block_chameleon_colors(
-                        self.rgb_img, rect, self.origin, self.dpr
-                    )
+                ch_bg, ch_fg = sample_block_chameleon_colors(
+                    self.rgb_img, rect, self.origin, self.dpr
+                )
                 blocks.append(
                     TranslatedBlock(
                         region_id=self.region_id,
@@ -946,7 +1143,7 @@ class TranslateWorker(QThread):
 
 
 class AITestKeyWorker(QThread):
-    test_done = pyqtSignal(str, bool, str)  # key_id, ok, message
+    test_done = pyqtSignal(str, bool, str)
 
     def __init__(self, key_item: dict[str, Any], target_lang: str = "ru"):
         super().__init__()

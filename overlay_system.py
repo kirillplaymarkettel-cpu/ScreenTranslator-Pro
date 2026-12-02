@@ -44,9 +44,17 @@ from ocr_translator import (
     WordItem,
     capture_virtual_pixmap,
     get_virtual_geometry,
+    make_blurred_pixmap,
 )
 from ui_theme import MINI_BAR_QSS, draw_vector_glyph, get_menu_qss, make_vector_icon
 from win_api import WinAPI
+
+
+def _screen_rect_for_point(pt: QPoint) -> QRect:
+    """Возвращает границы монитора, на котором находится точка (защита от обрезки на стыках экранов)."""
+    scr = QGuiApplication.screenAt(pt) or QGuiApplication.primaryScreen()
+    return scr.availableGeometry() if scr is not None else get_virtual_geometry()
+
 
 # =============================================================================
 # ВЫБОР ОБЛАСТИ С ОПЦИЕЙ «СТОП-КАДР»
@@ -173,7 +181,7 @@ class RegionSelector(QWidget):
 # =============================================================================
 
 class CopyPopupBar(QWidget):
-    """Контрастная кнопка Копировать (N) — по умолчанию вне текста (справа на панели / над рамкой)."""
+    """Контрастная кнопка Копировать (N) с привязкой к границам текущего монитора."""
 
     copy_clicked = pyqtSignal()
     clear_clicked = pyqtSignal()
@@ -250,12 +258,10 @@ class CopyPopupBar(QWidget):
 
 
 # =============================================================================
-# СПЕЦИАЛИЗИРОВАННЫЕ КНОПКИ МИНИ-ПАНЕЛИ (ГЛАЗ, ЗАМОРОЗКА, ИИ-СТАТУС)
+# СПЕЦИАЛИЗИРОВАННЫЕ КНОПКИ МИНИ-ПАНЕЛИ
 # =============================================================================
 
 class EyeToggleButton(QPushButton):
-    """Кнопка-глаз: зажатие ЛКМ временно скрывает перевод, клик ПКМ фиксирует скрытие."""
-
     hold_started = pyqtSignal()
     hold_ended = pyqtSignal()
     toggle_clicked = pyqtSignal()
@@ -313,8 +319,6 @@ class EyeToggleButton(QPushButton):
 
 
 class FreezeToggleButton(QPushButton):
-    """Кнопка заморозки: ЛКМ — вкл/выкл заморозки, ПКМ — быстрый выбор стиля фона."""
-
     right_clicked = pyqtSignal(QPoint)
 
     def __init__(self):
@@ -339,8 +343,6 @@ class FreezeToggleButton(QPushButton):
 
 
 class AIStatusButton(QPushButton):
-    """Кнопка AI с цветовой точкой-статусом (зелёная / жёлтая / красная / серая)."""
-
     def __init__(self):
         super().__init__()
         self.setCheckable(True)
@@ -375,11 +377,11 @@ class AIStatusButton(QPushButton):
 
 
 # =============================================================================
-# ФОНОВАЯ ПОДЛОЖКА ЗАМОРОЖЕННОЙ ОБЛАСТИ (4 СТИЛЯ + КАДРИРОВАНИЕ + ПЕРЕТАСКИВАНИЕ)
+# ФОНОВАЯ ПОДЛОЖКА ЗАМОРОЖЕННОЙ ОБЛАСТИ (УПРАВЛЯЕМОЕ МАТОВОЕ СТЕКЛО PILLOW)
 # =============================================================================
 
 class FrozenBackdropOverlay(QWidget):
-    """Фон стикера-заметки: прозрачный, однотонный, Acrylic (без лагов при перетаскивании) или снимок."""
+    """Фон стикера: прозрачный, однотонный, управляемое матовое стекло (Pillow Blur) или снимок."""
 
     backdrop_dragging = pyqtSignal(QPoint)
     backdrop_dragged = pyqtSignal()
@@ -396,14 +398,16 @@ class FrozenBackdropOverlay(QWidget):
 
         self._style = "acrylic"
         self._solid_color = QColor("#181C24")
-        self._solid_opacity = 92
+        self._solid_opacity = 55
+        self._blur_radius = 6
         self._click_through = False
         self._snapshot: Optional[QPixmap] = None
         self._snapshot_anchor = QPoint()
+        self._blurred_under: Optional[QPixmap] = None
         self._region_rect = QRect()
         self._is_dragging = False
+        self._is_fast_moving = False
         self._drag_last_global = QPoint()
-        self._acrylic_active = False
 
     def configure(
         self,
@@ -411,21 +415,25 @@ class FrozenBackdropOverlay(QWidget):
         style: str,
         solid_color: str,
         solid_opacity: int,
+        blur_radius: int,
         click_through: bool,
         snapshot: Optional[QPixmap],
         snapshot_anchor: QPoint,
+        blurred_under: Optional[QPixmap] = None,
         is_moving_fast: bool = False,
     ) -> None:
         self._region_rect = QRect(region_rect)
         self._style = style
         self._solid_color = QColor(solid_color)
-        self._solid_opacity = max(10, min(100, int(solid_opacity)))
+        self._solid_opacity = max(0, min(100, int(solid_opacity)))
+        self._blur_radius = max(0, min(25, int(blur_radius)))
         self._click_through = bool(click_through)
         self._snapshot = snapshot
         self._snapshot_anchor = QPoint(snapshot_anchor)
+        self._blurred_under = blurred_under
+        self._is_fast_moving = bool(is_moving_fast)
 
         if self._style == "transparent":
-            self._disable_acrylic()
             self.hide()
             return
 
@@ -439,27 +447,7 @@ class FrozenBackdropOverlay(QWidget):
         self.setCursor(
             Qt.CursorShape.ArrowCursor if self._click_through else Qt.CursorShape.SizeAllCursor
         )
-
-        # Acrylic: отключаем на время быстрого перетаскивания (убирает лаги Windows DWM!)
-        if self._style == "acrylic" and not is_moving_fast and not self._is_dragging:
-            if not self._acrylic_active:
-                alpha = int(self._solid_opacity * 2.1)
-                self._acrylic_active = WinAPI.set_window_acrylic(
-                    hwnd, True, self._solid_color.name(), alpha
-                )
-        else:
-            self._disable_acrylic()
-
         self.update()
-
-    def _disable_acrylic(self) -> None:
-        if self._acrylic_active:
-            WinAPI.set_window_acrylic(int(self.winId()), False)
-            self._acrylic_active = False
-
-    def hideEvent(self, event) -> None:
-        self._disable_acrylic()
-        super().hideEvent(event)
 
     def mousePressEvent(self, event) -> None:
         if self._click_through:
@@ -467,9 +455,7 @@ class FrozenBackdropOverlay(QWidget):
         if event.button() == Qt.MouseButton.LeftButton:
             self._is_dragging = True
             self._drag_last_global = event.globalPosition().toPoint()
-            if self._style == "acrylic":
-                self._disable_acrylic()
-                self.update()
+            self.update()
             event.accept()
 
     def mouseMoveEvent(self, event) -> None:
@@ -496,15 +482,15 @@ class FrozenBackdropOverlay(QWidget):
             painter.setClipRect(self.rect())
             painter.drawPixmap(offset_x, offset_y, self._snapshot)
         elif self._style == "acrylic":
-            if self._acrylic_active:
-                # Тончайший слой для перехвата кликов и ровного тона поверх Acrylic
+            # Управляемое матовое стекло: при быстром перетаскивании — лёгкий тон; в покое — Pillow Blur + тон
+            if not self._is_dragging and not self._is_fast_moving and self._blurred_under is not None:
+                painter.drawPixmap(self.rect(), self._blurred_under)
                 col = QColor(self._solid_color)
-                col.setAlpha(18)
+                col.setAlpha(int(self._solid_opacity * 2.55))
                 painter.fillRect(self.rect(), col)
             else:
-                # Временный гладкий полупрозрачный фон на время перетаскивания
                 col = QColor(self._solid_color)
-                col.setAlpha(int(self._solid_opacity * 2.1))
+                col.setAlpha(max(95, int(self._solid_opacity * 2.2)))
                 painter.fillRect(self.rect(), col)
         elif self._style == "solid":
             col = QColor(self._solid_color)
@@ -517,8 +503,6 @@ class FrozenBackdropOverlay(QWidget):
 # =============================================================================
 
 class RegionFrameOverlay(QWidget):
-    """Полая рамка: края и углы меняют размер, центр 100% сквозной для кликов."""
-
     region_resizing = pyqtSignal(QRect)
     region_resized = pyqtSignal(QRect)
     top_edge_hovered = pyqtSignal(bool)
@@ -552,7 +536,6 @@ class RegionFrameOverlay(QWidget):
         self._drag_start_pos = QPoint()
         self._drag_start_region = QRect()
 
-        # Микрозадержка ~180 мс для показа скрытой мини-панели при наведении на верхнюю грань
         self._hover_timer = QTimer(self)
         self._hover_timer.setSingleShot(True)
         self._hover_timer.setInterval(180)
@@ -695,8 +678,7 @@ class RegionFrameOverlay(QWidget):
         col.setAlpha(alpha)
 
         pen_style = Qt.PenStyle.DashLine if self._is_frozen else Qt.PenStyle.SolidLine
-        pen = QPen(col, 2, pen_style)
-        painter.setPen(pen)
+        painter.setPen(QPen(col, 2, pen_style))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         frame_rect = QRect(
             self.BORDER_PAD - 2,
@@ -713,7 +695,6 @@ class RegionFrameOverlay(QWidget):
         painter.fillRect(QRect(frame_rect.left() - 2, frame_rect.bottom() - 3, 6, 6), corner_col)
         painter.fillRect(QRect(frame_rect.right() - 3, frame_rect.bottom() - 3, 6, 6), corner_col)
 
-        # Строгое подчинение флагу show_progress_bar: если выключен — ничего не рисуем!
         if not self._show_progress:
             return
 
@@ -738,15 +719,14 @@ class RegionFrameOverlay(QWidget):
 
 
 # =============================================================================
-# НАСТРАИВАЕМАЯ 1/2-РЯДНАЯ МИНИ-ПАНЕЛЬ С ПКМ-МЕНЮ И МОНОХРОМНЫМИ ИКОНКАМИ
+# НАСТРАИВАЕМАЯ 1/2-РЯДНАЯ МИНИ-ПАНЕЛЬ v3.3 (С КНОПКАМИ ШРИФТА A− / A+)
 # =============================================================================
 
 class RegionControlBar(QWidget):
-    """Изолированная тёмная 1/2-рядная мини-панель без прыгающих кнопок."""
-
     auto_toggled = pyqtSignal(bool)
     interval_changed = pyqtSignal(float)
     compact_toggled = pyqtSignal(bool)
+    font_step_requested = pyqtSignal(int)     # -1 или +1
     eye_hold_started = pyqtSignal()
     eye_hold_ended = pyqtSignal()
     eye_toggle_clicked = pyqtSignal()
@@ -778,7 +758,7 @@ class RegionControlBar(QWidget):
         self._drag_start_global = QPoint()
         self._interval = 3.0
         self._is_loading = False
-        self._layout_sig: tuple[int, tuple[str, ...]] = (1, ())
+        self._layout_sig: tuple[int, tuple[str, ...]] = (2, ())
 
         self.container = QFrame(self)
         self.container.setObjectName("barFrame")
@@ -814,10 +794,9 @@ class RegionControlBar(QWidget):
         self._flash_copy_timer.setSingleShot(True)
         self._flash_copy_timer.timeout.connect(self._reset_copy_btn)
 
-        self.rebuild_layout(1, DEFAULT_TOOLBAR_LAYOUT)
+        self.rebuild_layout(2, DEFAULT_TOOLBAR_LAYOUT)
 
     def _create_widgets(self) -> None:
-        # Ручка перетаскивания (фиксированная ширина — меняет цвет при загрузке без сдвига кнопок!)
         self.grip = QLabel()
         self.grip.setFixedSize(16, 22)
         self.grip.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -825,7 +804,7 @@ class RegionControlBar(QWidget):
         self.grip.setToolTip("Перетащить область перевода (ПКМ — меню параметров)")
         self._set_grip_busy(False)
 
-        # Группа «Авто + интервал» (фиксированная ширина каждого элемента!)
+        # Группа «Авто + интервал»
         self.auto_group = QWidget(self.container)
         ag_lay = QHBoxLayout(self.auto_group)
         ag_lay.setContentsMargins(0, 0, 0, 0)
@@ -865,8 +844,39 @@ class RegionControlBar(QWidget):
         self.btn_compact.setIcon(make_vector_icon("compact", "#FFFFFF", 15))
         self.btn_compact.setIconSize(QSize(15, 15))
         self.btn_compact.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_compact.setToolTip("Компактный шрифт под узкие кнопки (3ds Max и т.д.)")
+        self.btn_compact.setToolTip(
+            "Компактный шрифт Aa (свой независимый размер + автоподгон не ниже минимума)"
+        )
         self.btn_compact.toggled.connect(self.compact_toggled.emit)
+
+        # Группа быстрого изменения шрифта A− / A+
+        self.font_step_group = QWidget(self.container)
+        fs_lay = QHBoxLayout(self.font_step_group)
+        fs_lay.setContentsMargins(0, 0, 0, 0)
+        fs_lay.setSpacing(2)
+
+        self.btn_font_minus = QPushButton()
+        self.btn_font_minus.setFixedSize(24, 22)
+        self.btn_font_minus.setIcon(make_vector_icon("font_minus", "#FFFFFF", 15))
+        self.btn_font_minus.setIconSize(QSize(15, 15))
+        self.btn_font_minus.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_font_minus.setToolTip(
+            "Уменьшить шрифт (крутит обычный шрифт или компактный Aa, если Aa включён)"
+        )
+        self.btn_font_minus.clicked.connect(lambda: self.font_step_requested.emit(-1))
+
+        self.btn_font_plus = QPushButton()
+        self.btn_font_plus.setFixedSize(24, 22)
+        self.btn_font_plus.setIcon(make_vector_icon("font_plus", "#FFFFFF", 15))
+        self.btn_font_plus.setIconSize(QSize(15, 15))
+        self.btn_font_plus.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_font_plus.setToolTip(
+            "Увеличить шрифт (крутит обычный шрифт или компактный Aa, если Aa включён)"
+        )
+        self.btn_font_plus.clicked.connect(lambda: self.font_step_requested.emit(1))
+
+        fs_lay.addWidget(self.btn_font_minus)
+        fs_lay.addWidget(self.btn_font_plus)
 
         # Кнопка Глаз
         self.btn_eye = EyeToggleButton()
@@ -892,8 +902,8 @@ class RegionControlBar(QWidget):
         # Кнопка Скриншот
         self.btn_shot = QPushButton()
         self.btn_shot.setFixedSize(26, 22)
-        self.btn_shot.setIcon(make_vector_icon("shot", "#FFFFFF", 15))
-        self.btn_shot.setIconSize(QSize(15, 15))
+        self.btn_shot.setIcon(make_vector_icon("shot", "#FFFFFF", 16))
+        self.btn_shot.setIconSize(QSize(16, 16))
         self.btn_shot.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_shot.setToolTip("Скриншот области с переводом")
         self.btn_shot.clicked.connect(self.screenshot_clicked.emit)
@@ -901,8 +911,8 @@ class RegionControlBar(QWidget):
         # Кнопка Копировать весь текст
         self.btn_copy_all = QPushButton()
         self.btn_copy_all.setFixedSize(26, 22)
-        self.btn_copy_all.setIcon(make_vector_icon("copy_all", "#FFFFFF", 15))
-        self.btn_copy_all.setIconSize(QSize(15, 15))
+        self.btn_copy_all.setIcon(make_vector_icon("copy_all", "#FFFFFF", 16))
+        self.btn_copy_all.setIconSize(QSize(16, 16))
         self.btn_copy_all.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_copy_all.setToolTip("Копировать весь текст области")
         self.btn_copy_all.clicked.connect(self.copy_all_clicked.emit)
@@ -914,8 +924,8 @@ class RegionControlBar(QWidget):
         # Кнопка Обновить сейчас
         self.btn_now = QPushButton()
         self.btn_now.setFixedSize(24, 22)
-        self.btn_now.setIcon(make_vector_icon("refresh", "#FFFFFF", 14))
-        self.btn_now.setIconSize(QSize(14, 14))
+        self.btn_now.setIcon(make_vector_icon("refresh", "#FFFFFF", 15))
+        self.btn_now.setIconSize(QSize(15, 15))
         self.btn_now.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_now.setToolTip("Обновить перевод сейчас")
         self.btn_now.clicked.connect(self.refresh_now.emit)
@@ -949,6 +959,7 @@ class RegionControlBar(QWidget):
         self._widget_map: dict[str, QWidget] = {
             "auto": self.auto_group,
             "compact": self.btn_compact,
+            "font_step": self.font_step_group,
             "eye": self.btn_eye,
             "freeze": self.btn_freeze,
             "pin_win": self.btn_pin_win,
@@ -966,7 +977,6 @@ class RegionControlBar(QWidget):
             return
         self._layout_sig = sig
 
-        # Очищаем оба ряда (виджеты не удаляются)
         for lay in (self._row1_lay, self._row2_lay):
             while lay.count():
                 item = lay.takeAt(0)
@@ -1024,7 +1034,7 @@ class RegionControlBar(QWidget):
         for code, title in (
             ("transparent", "1. Прозрачный фон (только плашки)"),
             ("solid", "2. Однотонный цвет"),
-            ("acrylic", "3. Матовое стекло (Acrylic)"),
+            ("acrylic", "3. Матовое стекло (настраиваемое размытие)"),
             ("snapshot", "4. Снимок с картинкой"),
         ):
             act = QAction(title, menu)
@@ -1080,9 +1090,8 @@ class RegionControlBar(QWidget):
     def set_loading(self, loading: bool) -> None:
         self._is_loading = bool(loading)
         self._set_grip_busy(self._is_loading)
-        # Меняем только цвет иконки «Обновить» без изменения геометрии кнопок!
         self.btn_now.setIcon(
-            make_vector_icon("refresh", "#38BDF8" if self._is_loading else "#FFFFFF", 14)
+            make_vector_icon("refresh", "#38BDF8" if self._is_loading else "#FFFFFF", 15)
         )
 
     def flash_screenshot_ok(self) -> None:
@@ -1093,7 +1102,7 @@ class RegionControlBar(QWidget):
         self._flash_shot_timer.start(800)
 
     def _reset_shot_btn(self) -> None:
-        self.btn_shot.setIcon(make_vector_icon("shot", "#FFFFFF", 15))
+        self.btn_shot.setIcon(make_vector_icon("shot", "#FFFFFF", 16))
         self.btn_shot.setStyleSheet("")
 
     def flash_copy_all_ok(self) -> None:
@@ -1104,18 +1113,17 @@ class RegionControlBar(QWidget):
         self._flash_copy_timer.start(800)
 
     def _reset_copy_btn(self) -> None:
-        self.btn_copy_all.setIcon(make_vector_icon("copy_all", "#FFFFFF", 15))
+        self.btn_copy_all.setIcon(make_vector_icon("copy_all", "#FFFFFF", 16))
         self.btn_copy_all.setStyleSheet("")
 
     def place_for_region(self, region: QRect) -> None:
         self.adjustSize()
-        vgeo = get_virtual_geometry()
-        x = max(vgeo.left() + 4, min(region.left(), vgeo.right() - self.width() - 4))
-        # Автопереворот: если 1- или 2-рядная панель упирается в верхний край — ставим под рамкой!
+        scr_geo = _screen_rect_for_point(region.center())
+        x = max(scr_geo.left() + 4, min(region.left(), scr_geo.right() - self.width() - 4))
         y = region.top() - self.height() - 10
-        if y < vgeo.top() + 4:
+        if y < scr_geo.top() + 4:
             y = region.bottom() + 10
-            if y + self.height() > vgeo.bottom() - 4:
+            if y + self.height() > scr_geo.bottom() - 4:
                 y = region.top() + 4
         self.move(x, y)
 
@@ -1168,13 +1176,13 @@ class RegionControlBar(QWidget):
 
 
 # =============================================================================
-# ЕДИНЫЙ ОВЕРЛЕЙ (ПРИОРИТЕТ ОБЛАСТЕЙ, КАДРИРОВАНИЕ, ХАМЕЛЕОН, 3 РЕЖИМА ВЫДЕЛЕНИЯ)
+# ЕДИНЫЙ ОВЕРЛЕЙ v3.3 (АНТИНАЛОЖЕНИЕ, МИН. ШРИФТ, ОБВОДКА, ХАМЕЛЕОН, ЗАМОРОЗКА)
 # =============================================================================
 
 class TranslationOverlay(QWidget):
     copied_done = pyqtSignal()
-    edit_block_requested = pyqtSignal(int, int)    # region_id, block_index_in_region
-    revert_block_requested = pyqtSignal(int, int)  # region_id, block_index_in_region
+    edit_block_requested = pyqtSignal(int, int)
+    revert_block_requested = pyqtSignal(int, int)
 
     def __init__(self, copy_bar: CopyPopupBar):
         super().__init__()
@@ -1195,10 +1203,11 @@ class TranslationOverlay(QWidget):
         self.blocks_by_region: dict[int, list[TranslatedBlock]] = {}
         self.region_order: list[int] = []
         self.region_rects: dict[int, QRect] = {}
-        self.clipped_regions: dict[int, QRect] = {}  # Замороженные области с кадрированием
+        self.clipped_regions: dict[int, QRect] = {}
+        self.frozen_region_styles: dict[int, str] = {}
         self.hidden_regions: set[int] = set()
 
-        self.active_blocks: list[tuple[int, int, TranslatedBlock]] = []  # (rid, local_bidx, blk)
+        self.active_blocks: list[tuple[int, int, TranslatedBlock]] = []
         self.word_items: list[WordItem] = []
         self.block_bg_rects: list[QRect] = []
 
@@ -1210,7 +1219,6 @@ class TranslationOverlay(QWidget):
         self._active_mode: Optional[str] = None
         self._context_menu_open = False
 
-        # Провайдер геометрии мини-панели и рамки для умного позиционирования кнопки «Копировать»
         self._anchor_provider: Optional[Callable[[int], tuple[Optional[QRect], Optional[QRect]]]] = None
 
         self._dragging = False
@@ -1229,6 +1237,13 @@ class TranslationOverlay(QWidget):
         self._cfg = dict(cfg)
         self._rebuild_all()
 
+    def set_region_frozen_style(self, region_id: int, style: Optional[str]) -> None:
+        if style:
+            self.frozen_region_styles[region_id] = style
+        else:
+            self.frozen_region_styles.pop(region_id, None)
+        self.update()
+
     def set_region_geometry(
         self, region_id: int, rect: QRect, is_clipped: bool = False
     ) -> None:
@@ -1242,7 +1257,6 @@ class TranslationOverlay(QWidget):
         self._rebuild_all()
 
     def translate_region_blocks(self, region_id: int, delta: QPoint, new_rect: QRect) -> None:
-        """Сдвигает замороженные блоки вместе с рамкой без повторного OCR."""
         if region_id in self.blocks_by_region:
             for blk in self.blocks_by_region[region_id]:
                 blk.global_rect.translate(delta)
@@ -1270,15 +1284,6 @@ class TranslationOverlay(QWidget):
 
     def get_region_blocks(self, region_id: int) -> list[TranslatedBlock]:
         return list(self.blocks_by_region.get(region_id, []))
-
-    def update_block_translation(
-        self, region_id: int, local_bidx: int, new_text: str, is_custom: bool
-    ) -> None:
-        blks = self.blocks_by_region.get(region_id)
-        if blks and 0 <= local_bidx < len(blks):
-            blks[local_bidx].translated_text = new_text
-            blks[local_bidx].is_custom = is_custom
-            self._rebuild_all()
 
     def update_all_matching_original(
         self, original_text: str, new_text: str, is_custom: bool
@@ -1311,6 +1316,7 @@ class TranslationOverlay(QWidget):
         self.blocks_by_region.pop(region_id, None)
         self.region_rects.pop(region_id, None)
         self.clipped_regions.pop(region_id, None)
+        self.frozen_region_styles.pop(region_id, None)
         self.hidden_regions.discard(region_id)
         if region_id in self.region_order:
             self.region_order.remove(region_id)
@@ -1323,6 +1329,7 @@ class TranslationOverlay(QWidget):
         self.region_order.clear()
         self.region_rects.clear()
         self.clipped_regions.clear()
+        self.frozen_region_styles.clear()
         self.hidden_regions.clear()
         self.active_blocks.clear()
         self.word_items.clear()
@@ -1337,7 +1344,6 @@ class TranslationOverlay(QWidget):
     def _is_occluded_by_earlier_regions(
         self, blk_rect: QRect, earlier_rects: list[QRect]
     ) -> bool:
-        """Правило приоритета областей: более ранняя область владеет своей зоной."""
         if not earlier_rects:
             return False
         center = blk_rect.center()
@@ -1366,10 +1372,8 @@ class TranslationOverlay(QWidget):
             blks = self.blocks_by_region.get(rid, [])
             clip_r = self.clipped_regions.get(rid)
             for local_bidx, blk in enumerate(blks):
-                # Проверка приоритета областей (только для обычных положительных ID областей)
                 if rid > 0 and self._is_occluded_by_earlier_regions(blk.global_rect, earlier_rects):
                     continue
-                # Если область заморожена и блок полностью за пределами кадрирования — пропускаем
                 if clip_r is not None and not clip_r.intersects(blk.global_rect):
                     continue
                 self.active_blocks.append((rid, local_bidx, blk))
@@ -1425,59 +1429,131 @@ class TranslationOverlay(QWidget):
             elif mode == "line":
                 self.setCursor(Qt.CursorShape.IBeamCursor)
 
+    @staticmethod
     def _fit_compact_font(
-        self, text: str, target_w: int, target_h: int, base_size: int
+        text: str, target_w: int, target_h: int, start_size: int, min_size: int
     ) -> int:
-        """Улучшенный компактный режим Aa: горизонтальный допуск выравнивает шрифт соседних кнопок."""
-        min_sz = 8
-        # Допуск (+28px, не менее 74px) не даёт узким словам вроде Plane сжиматься сильнее соседей
-        allowed_w = max(target_w + 28, 74)
+        """Уменьшает шрифт в режиме Aa, строго соблюдая минимальный порог min_size."""
+        lo = max(6, int(min_size))
+        hi = max(lo, int(start_size))
+        allowed_w = max(target_w + 26, 74)
         allowed_h = max(target_h + 6, 18)
-        for sz in range(base_size, min_sz - 1, -1):
+        for sz in range(hi, lo - 1, -1):
             fm = QFontMetrics(QFont("Segoe UI", sz))
             if fm.horizontalAdvance(text) <= allowed_w and fm.height() <= allowed_h:
                 return sz
-        return min_sz
+        return lo
 
     def _rebuild_layout(self) -> None:
+        """Раскладка с учётом двух независимых шрифтов, порога min_font_size и антиналожения."""
         self.word_items.clear()
         self.block_bg_rects.clear()
         origin = self._virtual_geo.topLeft()
-        base_font_size = int(self._cfg.get("font_size", 12))
+        min_font_size = max(6, int(self._cfg.get("min_font_size", 8)))
+        normal_font_size = max(min_font_size, int(self._cfg.get("font_size", 12)))
+        compact_font_size = max(min_font_size, int(self._cfg.get("compact_font_size", 9)))
         pad_x, pad_y = 4, 2
+
+        # Предварительно вычисляем локальные прямоугольники всех блоков для расчёта соседей
+        local_rects: list[QRect] = []
+        for _rid, _lbidx, blk in self.active_blocks:
+            local_rects.append(
+                QRect(
+                    blk.global_rect.x() - origin.x(),
+                    blk.global_rect.y() - origin.y(),
+                    blk.global_rect.width(),
+                    blk.global_rect.height(),
+                )
+            )
 
         g_idx = 0
         for b_idx, (rid, _local_bidx, blk) in enumerate(self.active_blocks):
-            local_orig = QRect(
-                blk.global_rect.x() - origin.x(),
-                blk.global_rect.y() - origin.y(),
-                blk.global_rect.width(),
-                blk.global_rect.height(),
-            )
+            local_orig = local_rects[b_idx]
             words = re.findall(r"\S+", blk.translated_text)
             if not words:
                 self.block_bg_rects.append(local_orig.adjusted(-2, -1, 2, 1))
                 continue
 
+            # Ищем ближайшего соседа снизу (чтобы не налезать на нижнюю строку меню!) и справа
+            next_y_below: Optional[int] = None
+            next_x_right: Optional[int] = None
+            for o_idx, (o_rid, _, _) in enumerate(self.active_blocks):
+                if o_idx == b_idx or o_rid != rid:
+                    continue
+                other = local_rects[o_idx]
+                # Сосед снизу в том же столбце
+                if (
+                    other.top() > local_orig.center().y()
+                    and other.left() < local_orig.right() + 24
+                    and other.right() > local_orig.left() - 24
+                ):
+                    if next_y_below is None or other.top() < next_y_below:
+                        next_y_below = other.top()
+                # Сосед справа на той же строке (например, правая колонка кнопок 3ds Max)
+                if (
+                    other.left() > local_orig.right()
+                    and other.top() < local_orig.bottom() + 4
+                    and other.bottom() > local_orig.top() - 4
+                ):
+                    if next_x_right is None or other.left() < next_x_right:
+                        next_x_right = other.left()
+
+            # 1. Выбираем шрифт: обычный или компактный (с защитой нижнего порога min_font_size)
             if blk.compact:
                 f_size = self._fit_compact_font(
-                    blk.translated_text, local_orig.width(), local_orig.height(), base_font_size
+                    blk.translated_text,
+                    local_orig.width(),
+                    local_orig.height(),
+                    compact_font_size,
+                    min_font_size,
                 )
             else:
-                f_size = base_font_size
+                f_size = normal_font_size
 
             fm = QFontMetrics(QFont("Segoe UI", f_size))
-            space_w = fm.horizontalAdvance(" ")
             line_h = fm.height() + 1
 
-            max_right = self._virtual_geo.width() - 8
-            if blk.compact:
-                max_line_w = max(local_orig.width() + 28, 76)
-            else:
-                max_line_w = max(local_orig.width() + 55, 150)
-            if local_orig.left() + max_line_w > max_right:
-                max_line_w = max(60, max_right - local_orig.left())
+            # Проверяем, плотный ли это список/меню (снизу нет места для 2-й строки)
+            tight_below = (
+                next_y_below is not None
+                and (next_y_below - local_orig.top()) < int(line_h * 1.85)
+            )
 
+            # Граница по правому краю текущего монитора
+            scr_geo = _screen_rect_for_point(blk.global_rect.center())
+            scr_right_local = scr_geo.right() - origin.x() - 6
+            scr_left_local = scr_geo.left() - origin.x() + 6
+
+            # 2. Вычисляем допустимую ширину строки
+            text_full_w = fm.horizontalAdvance(blk.translated_text)
+            if tight_below:
+                # Плотный список (меню 3ds Max): стараемся удержать 1 строку без наезда на нижнюю!
+                if next_x_right is not None:
+                    avail_right_w = max(local_orig.width() + 8, next_x_right - local_orig.left() - 8)
+                else:
+                    # Справа свободно — разрешаем плашке аккуратно уходить вправо до края экрана
+                    avail_right_w = max(local_orig.width() + 20, scr_right_local - local_orig.left() - 8)
+                # Если всё же не влезает в avail_right_w — мягко сжимаем шрифт до min_font_size
+                if text_full_w > avail_right_w and f_size > min_font_size:
+                    f_size = self._fit_compact_font(
+                        blk.translated_text, avail_right_w - 8, local_orig.height(), f_size, min_font_size
+                    )
+                    fm = QFontMetrics(QFont("Segoe UI", f_size))
+                    line_h = fm.height() + 1
+                    text_full_w = fm.horizontalAdvance(blk.translated_text)
+                max_line_w = max(avail_right_w, min(text_full_w + 6, scr_right_local - local_orig.left() - 6))
+            else:
+                if blk.compact:
+                    base_w = max(local_orig.width() + 26, 76)
+                else:
+                    base_w = max(local_orig.width() + 55, 150)
+                if next_x_right is not None:
+                    base_w = min(base_w, max(64, next_x_right - local_orig.left() - 6))
+                max_line_w = min(base_w, max(64, scr_right_local - local_orig.left() - 6))
+
+            space_w = fm.horizontalAdvance(" ")
+
+            # 3. Раскладываем слова по строкам
             lines: list[list[tuple[str, int]]] = [[]]
             cur_w = 0
             for w_text in words:
@@ -1489,6 +1565,15 @@ class TranslationOverlay(QWidget):
                     lines[-1].append((w_text, ww))
                     cur_w = ww if cur_w == 0 else cur_w + space_w + ww
 
+            # Если одна строка шире экрана справа — аккуратно сдвигаем левый край чуть левее
+            widest_line = max(
+                (sum(w_w for _, w_w in ln) + space_w * max(0, len(ln) - 1) for ln in lines),
+                default=local_orig.width(),
+            )
+            start_x = local_orig.left() + pad_x
+            if start_x + widest_line + pad_x > scr_right_local:
+                start_x = max(scr_left_local, scr_right_local - widest_line - pad_x)
+
             total_text_h = len(lines) * line_h
             start_y = local_orig.center().y() - total_text_h // 2
             if start_y < 2:
@@ -1497,7 +1582,7 @@ class TranslationOverlay(QWidget):
             bg_union = local_orig.adjusted(-2, -1, 2, 1)
             cur_y = start_y
             for ln in lines:
-                cur_x = local_orig.left() + pad_x
+                cur_x = start_x
                 for w_text, ww in ln:
                     w_rect = QRect(cur_x, cur_y, ww, line_h)
                     self.word_items.append(
@@ -1700,7 +1785,6 @@ class TranslationOverlay(QWidget):
         self.update()
 
     def _selected_originals_text(self) -> str:
-        """Собирает оригинальный текст для всех блоков, затронутых выделением."""
         if not self.selection_order:
             return ""
         indices = sorted(set(self.selection_order))
@@ -1723,9 +1807,7 @@ class TranslationOverlay(QWidget):
         menu = QMenu(self)
         menu.setStyleSheet(get_menu_qss(True))
 
-        # Информационная шапка с оригиналом / машинным / правкой
-        info_txt = f"Оригинал: {blk.original_text[:42]}"
-        act_info = QAction(info_txt, menu)
+        act_info = QAction(f"Оригинал: {blk.original_text[:42]}", menu)
         act_info.setEnabled(False)
         menu.addAction(act_info)
         if blk.is_custom and blk.machine_text:
@@ -1774,6 +1856,7 @@ class TranslationOverlay(QWidget):
         self._context_menu_open = False
 
     def _reposition_copy_bar(self) -> None:
+        """Размещает кнопку Копировать строго в пределах текущего монитора (не обрезается у края)."""
         if not self.selection_order:
             self.copy_bar.hide()
             return
@@ -1792,19 +1875,41 @@ class TranslationOverlay(QWidget):
         if self._anchor_provider is not None:
             bar_rect, frame_rect = self._anchor_provider(first_word.region_id)
 
+        ref_pt = (
+            frame_rect.center()
+            if frame_rect is not None
+            else QPoint(origin.x() + first_word.local_rect.center().x(), origin.y() + first_word.local_rect.center().y())
+        )
+        scr_geo = _screen_rect_for_point(ref_pt)
+
         gx = origin.x() + first_word.local_rect.left()
         gy = origin.y() + first_word.local_rect.top() - self.copy_bar.height() - 6
 
         if pos_mode == "bar_right" and bar_rect is not None:
             gx = bar_rect.right() + 6
             gy = bar_rect.top() + max(0, (bar_rect.height() - self.copy_bar.height()) // 2)
-            if gx + self.copy_bar.width() > self._virtual_geo.right() - 4:
-                gx = bar_rect.left() - self.copy_bar.width() - 6
+            # Если справа от панели не влезает на текущем мониторе — ставим слева от панели!
+            if gx + self.copy_bar.width() > scr_geo.right() - 4:
+                left_try = bar_rect.left() - self.copy_bar.width() - 6
+                if left_try >= scr_geo.left() + 4:
+                    gx = left_try
+                else:
+                    # Иначе ставим полоской прямо над/под панелью
+                    gx = bar_rect.left()
+                    gy = (
+                        bar_rect.top() - self.copy_bar.height() - 4
+                        if bar_rect.top() - self.copy_bar.height() - 4 >= scr_geo.top() + 4
+                        else bar_rect.bottom() + 4
+                    )
         elif pos_mode == "above_frame" and frame_rect is not None:
-            ref_top = bar_rect.top() if (bar_rect is not None and bar_rect.top() < frame_rect.top()) else frame_rect.top()
+            ref_top = (
+                bar_rect.top()
+                if (bar_rect is not None and bar_rect.top() < frame_rect.top())
+                else frame_rect.top()
+            )
             gx = frame_rect.left()
             gy = ref_top - self.copy_bar.height() - 6
-            if gy < self._virtual_geo.top() + 4:
+            if gy < scr_geo.top() + 4:
                 gy = frame_rect.bottom() + 8
         elif pos_mode == "below_frame" and frame_rect is not None:
             ref_bot = (
@@ -1814,20 +1919,19 @@ class TranslationOverlay(QWidget):
             )
             gx = frame_rect.left()
             gy = ref_bot + 8
-            if gy + self.copy_bar.height() > self._virtual_geo.bottom() - 4:
+            if gy + self.copy_bar.height() > scr_geo.bottom() - 4:
                 gy = frame_rect.top() - self.copy_bar.height() - 8
         else:
-            # Возле первого выделенного слова (или запасной вариант для полноэкранного режима)
-            if gy < self._virtual_geo.top() + 4:
+            if gy < scr_geo.top() + 4:
                 gy = origin.y() + first_word.local_rect.bottom() + 6
 
         gx = max(
-            self._virtual_geo.left() + 4,
-            min(gx, self._virtual_geo.right() - self.copy_bar.width() - 4),
+            scr_geo.left() + 4,
+            min(gx, scr_geo.right() - self.copy_bar.width() - 4),
         )
         gy = max(
-            self._virtual_geo.top() + 4,
-            min(gy, self._virtual_geo.bottom() - self.copy_bar.height() - 4),
+            scr_geo.top() + 4,
+            min(gy, scr_geo.bottom() - self.copy_bar.height() - 4),
         )
 
         self.copy_bar.move(gx, gy)
@@ -1860,6 +1964,12 @@ class TranslationOverlay(QWidget):
         self.copy_bar.hide()
         self.update()
 
+    def _should_hide_word_bg_for_region(self, rid: int) -> bool:
+        if not self._cfg.get("freeze_hide_word_bg", True):
+            return False
+        st = self.frozen_region_styles.get(rid)
+        return st in ("solid", "acrylic")
+
     def paintEvent(self, _event) -> None:
         if not self.active_blocks:
             return
@@ -1873,30 +1983,44 @@ class TranslationOverlay(QWidget):
         default_txt = QColor(str(self._cfg.get("text_color", "#FFFFFF")))
         use_chameleon = bool(self._cfg.get("chameleon_bg", False))
         highlight_custom = bool(self._cfg.get("highlight_custom_dict", True))
+        border_on = bool(self._cfg.get("block_border_enabled", False))
+        border_auto = bool(self._cfg.get("block_border_auto", True))
+        custom_border_col = QColor(str(self._cfg.get("block_border_color", "#7A869A")))
 
-        # 1. Подложки блоков (с поддержкой Хамелеона, подсветки пользовательских правок и кадрирования)
+        # 1. Подложки и окантовка блоков
         for b_idx, rect in enumerate(self.block_bg_rects):
             rid, _lbidx, blk = self.active_blocks[b_idx]
             clip_r = self._local_clip_for_region(rid)
+            hide_bg = self._should_hide_word_bg_for_region(rid)
+
             painter.save()
             if clip_r is not None:
                 painter.setClipRect(clip_r)
 
-            if use_chameleon and blk.chameleon_bg:
-                bg_col = QColor(blk.chameleon_bg)
-                bg_col.setAlpha(max(220, int(bg_opacity * 2.55)))
-            else:
-                bg_col = default_bg
+            if not hide_bg:
+                if use_chameleon and blk.chameleon_bg:
+                    bg_col = QColor(blk.chameleon_bg)
+                    bg_col.setAlpha(max(225, int(bg_opacity * 2.55)))
+                else:
+                    bg_col = default_bg
 
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(bg_col))
-            painter.drawRoundedRect(rect, 4, 4)
+                if border_on:
+                    if border_auto:
+                        lum = 0.299 * bg_col.red() + 0.587 * bg_col.green() + 0.114 * bg_col.blue()
+                        b_col = QColor(215, 224, 238, 135) if lum < 128.0 else QColor(42, 50, 62, 145)
+                    else:
+                        b_col = QColor(custom_border_col)
+                        b_col.setAlpha(210)
+                    painter.setPen(QPen(b_col, 1.0))
+                else:
+                    painter.setPen(Qt.PenStyle.NoPen)
+
+                painter.setBrush(QBrush(bg_col))
+                painter.drawRoundedRect(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5), 4.0, 4.0)
 
             if highlight_custom and blk.is_custom:
                 painter.setPen(QPen(QColor("#F59E0B"), 1.6))
-                painter.drawLine(
-                    rect.left() + 3, rect.bottom(), rect.right() - 3, rect.bottom()
-                )
+                painter.drawLine(rect.left() + 3, rect.bottom(), rect.right() - 3, rect.bottom())
             painter.restore()
 
         # 2. Слова
@@ -1904,6 +2028,8 @@ class TranslationOverlay(QWidget):
         for item in self.word_items:
             rid, _lbidx, blk = self.active_blocks[item.block_idx]
             clip_r = self._local_clip_for_region(rid)
+            hide_bg = self._should_hide_word_bg_for_region(rid)
+
             painter.save()
             if clip_r is not None:
                 painter.setClipRect(clip_r)
@@ -1918,18 +2044,29 @@ class TranslationOverlay(QWidget):
                 painter.setBrush(QColor(255, 255, 255, 50))
                 painter.drawRoundedRect(item.local_rect.adjusted(-2, -1, 2, 1), 3, 3)
 
-            if use_chameleon and blk.chameleon_fg:
+            if hide_bg:
+                # Текст прямо на матовом/однотонном фоне стикера: контрастная тень для чёткости
+                f_bg = QColor(str(self._cfg.get("freeze_solid_color", "#181C24")))
+                f_lum = 0.299 * f_bg.red() + 0.587 * f_bg.green() + 0.114 * f_bg.blue()
+                txt_col = QColor("#111418") if f_lum > 165.0 else default_txt
+                if f_lum <= 165.0:
+                    painter.setPen(QColor(0, 0, 0, 170))
+                    painter.drawText(
+                        item.local_rect.translated(1, 1),
+                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                        item.text,
+                    )
+            elif use_chameleon and blk.chameleon_fg:
                 txt_col = QColor(blk.chameleon_fg)
             else:
                 txt_col = default_txt
-
-            if not (use_chameleon and blk.chameleon_bg) and bg_opacity < 40:
-                painter.setPen(QColor(0, 0, 0, 220))
-                painter.drawText(
-                    item.local_rect.translated(1, 1),
-                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                    item.text,
-                )
+                if bg_opacity < 40:
+                    painter.setPen(QColor(0, 0, 0, 220))
+                    painter.drawText(
+                        item.local_rect.translated(1, 1),
+                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                        item.text,
+                    )
 
             painter.setPen(txt_col)
             painter.drawText(
@@ -1952,14 +2089,14 @@ class TranslationOverlay(QWidget):
 
 
 # =============================================================================
-# СЕССИЯ МОНТАЖНОЙ ОБЛАСТИ (С АНТИПРИЗРАКОМ, ЗАМОРОЗКОЙ И ПРИВЯЗКОЙ К ОКНУ)
+# СЕССИЯ МОНТАЖНОЙ ОБЛАСТИ v3.3
 # =============================================================================
 
 class RegionSession:
     def __init__(self, region_id: int, rect: QRect, cfg: dict[str, Any]):
         self.region_id = region_id
         self.rect = QRect(rect)
-        self.scan_version = 0  # Монотонный счётчик против «призрачных» переводов!
+        self.scan_version = 0
         self.last_ocr_signature = ""
 
         self.auto_refresh = bool(cfg.get("auto_refresh", False))
@@ -1970,11 +2107,14 @@ class RegionSession:
         self.eye_toggle_hidden = False
         self.pinned_hidden = False
 
-        # Заморозка / Стикер-заметка
+        # Заморозка / Стикер-заметка + управляемое матовое стекло
         self.is_frozen = False
         self.freeze_style = str(cfg.get("freeze_bg_style", "acrylic"))
         self.frozen_snapshot: Optional[QPixmap] = None
         self.frozen_anchor_pos = QPoint(rect.topLeft())
+        self.frozen_bg_under: Optional[QPixmap] = None
+        self.frozen_bg_blurred: Optional[QPixmap] = None
+        self._blur_cache_radius: int = -1
         self.is_fast_moving = False
 
         # Привязка к окну (HWND)
@@ -1991,6 +2131,7 @@ class RegionSession:
         self.elapsed_ms = 0
         self.loading_phase = 0.0
         self.last_captured_img: Optional[np.ndarray] = None
+        self.last_captured_dpr: float = 1.0
         self.worker: Optional[TranslateWorker] = None
 
         self.backdrop = FrozenBackdropOverlay()
@@ -2004,6 +2145,21 @@ class RegionSession:
     def next_scan_version(self) -> int:
         self.scan_version += 1
         return self.scan_version
+
+    def set_frozen_bg_under(self, raw_pm: Optional[QPixmap], blur_radius: int) -> None:
+        self.frozen_bg_under = raw_pm
+        if raw_pm is not None:
+            self._blur_cache_radius = int(blur_radius)
+            self.frozen_bg_blurred = make_blurred_pixmap(raw_pm, self._blur_cache_radius)
+        else:
+            self.frozen_bg_blurred = None
+            self._blur_cache_radius = -1
+
+    def ensure_blurred_up_to_date(self, blur_radius: int) -> None:
+        rad = int(blur_radius)
+        if self.frozen_bg_under is not None and rad != self._blur_cache_radius:
+            self._blur_cache_radius = rad
+            self.frozen_bg_blurred = make_blurred_pixmap(self.frozen_bg_under, rad)
 
     def own_hwnds(self) -> set[int]:
         out: set[int] = set()
@@ -2036,14 +2192,19 @@ class RegionSession:
             return
 
         if self.is_frozen:
+            blur_rad = int(cfg.get("freeze_blur_radius", 6))
+            if self.freeze_style == "acrylic":
+                self.ensure_blurred_up_to_date(blur_rad)
             self.backdrop.configure(
                 self.rect,
                 self.freeze_style,
                 str(cfg.get("freeze_solid_color", "#181C24")),
-                int(cfg.get("freeze_solid_opacity", 92)),
+                int(cfg.get("freeze_solid_opacity", 55)),
+                blur_rad,
                 bool(cfg.get("freeze_click_through", False)),
                 self.frozen_snapshot,
                 self.frozen_anchor_pos,
+                blurred_under=self.frozen_bg_blurred,
                 is_moving_fast=self.is_fast_moving,
             )
         else:
@@ -2069,7 +2230,7 @@ class RegionSession:
             ai_enabled=bool(cfg.get("ai_enabled", False)),
             ai_state=ai_state,
             ai_tooltip=ai_tooltip,
-            rows=int(cfg.get("toolbar_rows", 1)),
+            rows=int(cfg.get("toolbar_rows", 2)),
             layout_order=list(cfg.get("toolbar_layout", DEFAULT_TOOLBAR_LAYOUT)),
         )
         self.bar.place_for_region(self.rect)
@@ -2084,7 +2245,7 @@ class RegionSession:
             self.bar.hide()
 
     def close(self) -> None:
-        self.scan_version += 1  # Аннулируем любые незавершённые фоновые потоки
+        self.scan_version += 1
         self.backdrop.hide()
         self.frame.hide()
         self.bar.hide()

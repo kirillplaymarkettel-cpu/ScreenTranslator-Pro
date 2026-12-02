@@ -13,7 +13,7 @@ from typing import Any, Optional
 # БАЗОВЫЕ КОНСТАНТЫ, ПУТИ И ЛОГИРОВАНИЕ
 # =============================================================================
 
-APP_VERSION = "v3.2"
+APP_VERSION = "v3.3"
 APP_NAME = f"ScreenTranslator Pro {APP_VERSION}"
 APP_AUTHOR = "Chepizhko Kirill"
 
@@ -179,13 +179,18 @@ TOOLBAR_ROW_BREAK = "__ROW_BREAK__"
 TOOLBAR_BUTTONS_META: dict[str, dict[str, str]] = {
     "auto": {
         "title": "Автообновление и интервал (− / +)",
-        "icon": "refresh",
+        "icon": "timer",
         "hotkey_key": "hotkey_autorefresh",
     },
     "compact": {
         "title": "Компактный шрифт (Aa)",
         "icon": "compact",
         "hotkey_key": "hotkey_compact",
+    },
+    "font_step": {
+        "title": "Размер шрифта (A− / A+)",
+        "icon": "font_plus",
+        "hotkey_key": "",
     },
     "eye": {
         "title": "До / После (скрыть перевод)",
@@ -237,9 +242,11 @@ TOOLBAR_BUTTONS_META: dict[str, dict[str, str]] = {
 DEFAULT_TOOLBAR_LAYOUT: list[str] = [
     "auto",
     "compact",
+    "font_step",
     "eye",
     "freeze",
     "pin_win",
+    TOOLBAR_ROW_BREAK,
     "shot",
     "copy_all",
     "ai",
@@ -261,7 +268,7 @@ AI_PROVIDERS: list[dict[str, Any]] = [
         "guide": (
             "1. Открой Google AI Studio (aistudio.google.com) и войди в Google-аккаунт.\n"
             "2. Нажми кнопку «Get API key» → «Create API key».\n"
-            "3. Скопируй ключ и вставь в поле API-ключ ниже (карта не требуется)."
+            "3. Скопируй ключ (начинается на AIza...) и вставь в поле ниже (карта не требуется)."
         ),
     },
     {
@@ -390,7 +397,7 @@ AI_PROVIDERS_MAP: dict[str, dict[str, Any]] = {p["id"]: p for p in AI_PROVIDERS}
 
 
 # =============================================================================
-# КОНФИГУРАЦИЯ ПО УМОЛЧАНИЮ
+# КОНФИГУРАЦИЯ ПО УМОЛЧАНИЮ v3.3
 # =============================================================================
 
 HOTKEY_FIELDS: list[tuple[str, str]] = [
@@ -416,11 +423,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "target_lang": "ru",
     "engine_mode": "auto",               # "auto", "online", "offline"
     "ocr_mode": "auto",                  # "auto", "winocr", "rapidocr"
+    "winocr_enhance": True,              # Апскейл 2x + автоконтраст для мелких тёмных шрифтов (3ds Max)
     "skip_target_lang": True,
     "split_camel_case": True,
     "highlight_custom_dict": True,
     "chameleon_bg": False,
-    "font_size": 12,
+    "block_border_enabled": False,       # Окантовка плашек (разделение соседних кнопок)
+    "block_border_auto": True,           # Авто-контраст цвета обводки
+    "block_border_color": "#7A869A",     # Пользовательский цвет обводки
+    "font_size": 12,                     # Обычный размер шрифта (6..36)
+    "compact_font_size": 9,              # Независимый размер шрифта в компактном режиме Aa (6..32)
+    "min_font_size": 8,                  # Минимальный порог шрифта при автоподгоне (6..24)
     "text_color": "#FFFFFF",
     "bg_color": "#000000",
     "bg_opacity": 88,
@@ -435,12 +448,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "hidden_bar_on_key": False,
     "hidden_bar_trigger_key": "alt",     # "alt", "ctrl", "shift"
     "hidden_bar_on_hover": True,
-    "toolbar_rows": 1,                   # 1 или 2
+    "toolbar_rows": 2,                   # По умолчанию 2 ряда
     "toolbar_layout": list(DEFAULT_TOOLBAR_LAYOUT),
     "copy_button_pos": "bar_right",      # "bar_right", "above_frame", "below_frame", "near_word"
-    "freeze_bg_style": "acrylic",        # "transparent", "solid", "acrylic", "snapshot"
+    "freeze_bg_style": "acrylic",        # "transparent", "solid", "acrylic" (управляемое стекло), "snapshot"
     "freeze_solid_color": "#181C24",
-    "freeze_solid_opacity": 92,
+    "freeze_solid_opacity": 55,          # Прозрачность тона (0..100%)
+    "freeze_blur_radius": 6,             # Сила размытия матового стекла (0..25 px)
+    "freeze_hide_word_bg": True,         # Скрывать отдельные плашки под словами на однотонном/матовом фоне
     "freeze_click_through": False,
     "freeze_frame_select": False,        # Стоп-кадр при выделении области
     "screenshot_mode": "both",           # "clipboard", "file", "both"
@@ -457,7 +472,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "ai_context": "Интерфейс компьютерной программы",
     "ai_keys": [],
     "auto_profile_by_exe": True,
-    # Все 14 горячих клавиш из таблицы ТЗ
+    # Все 14 горячих клавиш
     "hotkey_region": "Alt+Q",
     "hotkey_add_region": "Alt+Shift+Q",
     "hotkey_screen": "Alt+W",
@@ -506,13 +521,17 @@ def normalize_config(raw: dict[str, Any]) -> dict[str, Any]:
                 cfg[k] = v
 
     cfg["refresh_interval"] = clamp_interval(cfg.get("refresh_interval", 3.0))
-    cfg["font_size"] = max(8, min(32, int(cfg.get("font_size", 12))))
+    cfg["min_font_size"] = max(6, min(24, int(cfg.get("min_font_size", 8))))
+    cfg["font_size"] = max(cfg["min_font_size"], min(36, int(cfg.get("font_size", 12))))
+    cfg["compact_font_size"] = max(
+        cfg["min_font_size"], min(32, int(cfg.get("compact_font_size", 9)))
+    )
     cfg["bg_opacity"] = max(0, min(100, int(cfg.get("bg_opacity", 88))))
     cfg["border_opacity"] = max(10, min(100, int(cfg.get("border_opacity", 75))))
-    cfg["freeze_solid_opacity"] = max(10, min(100, int(cfg.get("freeze_solid_opacity", 92))))
-    cfg["toolbar_rows"] = 2 if int(cfg.get("toolbar_rows", 1)) == 2 else 1
+    cfg["freeze_solid_opacity"] = max(0, min(100, int(cfg.get("freeze_solid_opacity", 55))))
+    cfg["freeze_blur_radius"] = max(0, min(25, int(cfg.get("freeze_blur_radius", 6))))
+    cfg["toolbar_rows"] = 2 if int(cfg.get("toolbar_rows", 2)) == 2 else 1
 
-    # Валидация конструктора кнопок
     layout = cfg.get("toolbar_layout")
     if not isinstance(layout, list) or not layout:
         cfg["toolbar_layout"] = list(DEFAULT_TOOLBAR_LAYOUT)
@@ -531,7 +550,6 @@ def normalize_config(raw: dict[str, Any]) -> dict[str, Any]:
                 cleaned.append(item)
         cfg["toolbar_layout"] = cleaned if cleaned else list(DEFAULT_TOOLBAR_LAYOUT)
 
-    # Валидация списка ИИ-ключей
     ai_keys = cfg.get("ai_keys")
     if not isinstance(ai_keys, list):
         cfg["ai_keys"] = []
@@ -556,7 +574,6 @@ def normalize_config(raw: dict[str, Any]) -> dict[str, Any]:
             )
         cfg["ai_keys"] = norm_keys
 
-    # Разрешение конфликта одинаковых модификаторов выделения
     mods = [cfg["mod_brush"], cfg["mod_area"], cfg["mod_line"]]
     if len(set(mods)) < 3:
         cfg["mod_brush"] = "ctrl"
@@ -598,7 +615,7 @@ def sanitize_config_for_export(
 
 
 # =============================================================================
-# ОПРЕДЕЛЕНИЕ ЯЗЫКА И РАЗДЕЛЕНИЕ CAMELCASE (ОБЩИЕ УТИЛИТЫ)
+# ОПРЕДЕЛЕНИЕ ЯЗЫКА, РАЗДЕЛЕНИЕ CAMELCASE И ФИЛЬТР OCR-МУСОРА
 # =============================================================================
 
 _RE_CAMEL_1 = re.compile(r"([a-z0-9])([A-Z])")
@@ -606,6 +623,9 @@ _RE_CAMEL_2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _RE_LETTERS = re.compile(
     r"[A-Za-z\u0400-\u04ff\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7afÀ-ÖØ-öø-ÿ]"
 )
+_RE_INTERNAL_DIGIT_CORRUPT = re.compile(r"[A-Za-z\u0400-\u04ff]\d+[a-z\u0430-\u044f]{2,}")
+_RE_LEADING_DIGIT_WORD = re.compile(r"^\d[a-z]{3,}$")
+_RE_INTERNAL_PUNCT_CORRUPT = re.compile(r"[A-Za-z]['\"`~^][A-Za-z0-9]|[A-Za-z]\.\.[A-Za-z]")
 
 
 def split_camel_case_text(text: str) -> str:
@@ -645,6 +665,44 @@ def detect_script_lang(text: str) -> str:
 
 def is_pure_symbols_or_numbers(text: str) -> bool:
     return len(_RE_LETTERS.findall(text)) == 0
+
+
+def is_garbage_ocr_text(text: str) -> bool:
+    """Отсекает очевидные кракозябры OCR (например, русскую строку, прочитанную EN-движком)."""
+    s = text.strip()
+    if not s or is_pure_symbols_or_numbers(s):
+        return True
+    # Пропускаем короткие валидные названия, пути и горячие клавиши
+    if len(s) <= 2:
+        return len(re.findall(r"[A-Za-z\u0400-\u04ff\u4e00-\u9fff]", s)) == 0
+
+    tokens = s.split()
+    corrupt_tokens = 0
+    for tok in tokens:
+        clean_tok = tok.strip(".,:;!?()[]{}")
+        if not clean_tok:
+            continue
+        # Не считаем мусором обычные слова вроде "don't", "it's", "3ds", "Box001", "v3.2"
+        if clean_tok.lower().endswith(("'s", "'t", "'re", "'ve", "'ll", "'m", "'d")):
+            continue
+        if _RE_INTERNAL_DIGIT_CORRUPT.search(clean_tok):
+            corrupt_tokens += 1
+            continue
+        if _RE_LEADING_DIGIT_WORD.match(clean_tok):
+            corrupt_tokens += 1
+            continue
+        if _RE_INTERNAL_PUNCT_CORRUPT.search(clean_tok):
+            corrupt_tokens += 1
+            continue
+        # Смесь кириллицы и латиницы в одном слове
+        if re.search(r"[A-Za-z]", clean_tok) and re.search(r"[\u0400-\u04ff]", clean_tok):
+            corrupt_tokens += 1
+
+    if len(tokens) == 1:
+        return corrupt_tokens >= 1
+    if len(tokens) <= 3:
+        return corrupt_tokens >= 2
+    return (corrupt_tokens / max(1, len(tokens))) >= 0.35
 
 
 def is_already_target_lang(text: str, target_lang: str) -> bool:
@@ -691,11 +749,11 @@ def lang_title(code: str) -> str:
 
 
 # =============================================================================
-# ПОСТОЯННЫЙ СЛОВАРЬ-КЭШ v3.2 (original / machine / custom / is_custom)
+# ПОСТОЯННЫЙ СЛОВАРЬ-КЭШ v3.3 (original / machine / custom / is_custom)
 # =============================================================================
 
 class DictionaryCache:
-    """Потокобезопасный словарь-кэш с поддержкой пользовательских правок и миграцией из v3.0."""
+    """Потокобезопасный словарь-кэш с поддержкой пользовательских правок и дедупликацией."""
 
     def __init__(self, path: str = DICT_CACHE_PATH):
         self.path = path
@@ -705,12 +763,15 @@ class DictionaryCache:
 
     @staticmethod
     def _normalize_entry(orig: str, raw_val: Any) -> Optional[dict[str, Any]]:
+        clean_orig = orig.strip()
+        if not clean_orig:
+            return None
         if isinstance(raw_val, str):
             tr = raw_val.strip()
             if not tr:
                 return None
             return {
-                "original": orig,
+                "original": clean_orig,
                 "machine": tr,
                 "custom": "",
                 "is_custom": False,
@@ -724,7 +785,7 @@ class DictionaryCache:
             if not machine and not custom:
                 return None
             return {
-                "original": str(raw_val.get("original") or orig),
+                "original": clean_orig,
                 "machine": machine or custom,
                 "custom": custom,
                 "is_custom": is_custom,
@@ -736,7 +797,7 @@ class DictionaryCache:
             self._data = {}
             if not os.path.exists(self.path):
                 return
-            migrated = False
+            changed = False
             try:
                 with open(self.path, "r", encoding="utf-8") as f:
                     loaded = json.load(f)
@@ -746,14 +807,19 @@ class DictionaryCache:
                             continue
                         clean_bucket: dict[str, dict[str, Any]] = {}
                         for orig, val in bucket_val.items():
-                            if isinstance(val, str):
-                                migrated = True
-                            norm = self._normalize_entry(str(orig), val)
+                            clean_orig = str(orig).strip()
+                            if clean_orig != str(orig) or isinstance(val, str):
+                                changed = True
+                            norm = self._normalize_entry(clean_orig, val)
                             if norm is not None:
-                                clean_bucket[str(orig)] = norm
+                                prev = clean_bucket.get(clean_orig)
+                                if prev and prev.get("is_custom") and not norm.get("is_custom"):
+                                    changed = True
+                                    continue
+                                clean_bucket[clean_orig] = norm
                         if clean_bucket:
                             self._data[str(bucket_key)] = clean_bucket
-                if migrated:
+                if changed:
                     self._save_unlocked()
             except Exception as exc:
                 logger.warning("Ошибка загрузки dictionary_cache.json: %s", exc)
@@ -785,7 +851,6 @@ class DictionaryCache:
                     entry = copy.deepcopy(bucket[norm])
                     entry["bucket"] = k
                     return entry
-            # Запасной поиск по любому бакету с тем же целевым языком (например, после смены src)
             suffix = f"->{tgt}"
             for k, bucket in self._data.items():
                 if k.endswith(suffix) and norm in bucket:
@@ -813,12 +878,13 @@ class DictionaryCache:
                 tr_clean = tr.strip()
                 if not norm or not tr_clean or norm == tr_clean:
                     continue
+                if is_garbage_ocr_text(norm):
+                    continue
                 detected = detect_script_lang(norm) if src == "auto" else src
                 bucket_key = f"{detected}->{tgt}"
                 bucket = self._data.setdefault(bucket_key, {})
                 existing = bucket.get(norm)
                 if existing:
-                    # Пользовательскую правку никогда не затираем машинным переводом
                     if existing.get("is_custom"):
                         if not existing.get("machine"):
                             existing["machine"] = tr_clean
@@ -954,13 +1020,14 @@ class DictionaryCache:
                     continue
                 target_bucket = self._data.setdefault(str(bkey), {})
                 for orig, val in bucket.items():
-                    norm = self._normalize_entry(str(orig), val)
+                    clean_orig = str(orig).strip()
+                    norm = self._normalize_entry(clean_orig, val)
                     if norm is None:
                         continue
-                    existing = target_bucket.get(str(orig))
+                    existing = target_bucket.get(clean_orig)
                     if existing and merge and existing.get("is_custom") and not norm.get("is_custom"):
                         continue
-                    target_bucket[str(orig)] = norm
+                    target_bucket[clean_orig] = norm
                     imported_count += 1
             self._save_unlocked()
         return imported_count
@@ -1007,7 +1074,10 @@ class ProfileManager:
 
     def list_profiles(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [copy.deepcopy(v) for _, v in sorted(self._profiles.items(), key=lambda x: x[0].lower())]
+            return [
+                copy.deepcopy(v)
+                for _, v in sorted(self._profiles.items(), key=lambda x: x[0].lower())
+            ]
 
     def get_profile(self, name: str) -> Optional[dict[str, Any]]:
         with self._lock:
@@ -1176,7 +1246,6 @@ def import_backup_json(
     if import_config and isinstance(sections.get("config"), dict):
         imported_cfg = normalize_config(sections["config"])
         if preserve_existing_api_keys:
-            # Если в бэкапе ключи пустые — сохраняем текущие локальные ключи
             existing_map = {
                 (k.get("provider"), k.get("name")): k.get("api_key", "")
                 for k in current_cfg.get("ai_keys", [])
